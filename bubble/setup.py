@@ -379,22 +379,38 @@ def _ensure_dependencies():
         _ensure_incus_initialized()
 
 
-def _ensure_incus_initialized():
-    """Check that Incus has a storage pool; run 'incus admin init --auto' if not."""
+def _incus_query(args: list[str]) -> subprocess.CompletedProcess | None:
     try:
-        result = subprocess.run(
-            ["incus", "storage", "list", "--format=json"],
+        return subprocess.run(
+            ["incus", *args],
             capture_output=True,
             text=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
         )
-        if result.returncode == 0:
-            pools = json.loads(result.stdout) if result.stdout.strip() else []
-            if pools:
-                return  # Already initialized
-    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
-        return  # Can't check — proceed optimistically
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+
+
+def _ensure_incus_initialized():
+    """Run 'incus admin init --auto' on a server that has no storage pool yet.
+
+    A launch needs a root disk in the current project's default profile. A user in
+    the restricted `incus` group (served by incus-user) can read that profile but
+    may be refused the server's pool list, so the profile is checked first, and only
+    a pool list that succeeds and is empty counts as uninitialized.
+    """
+    root = _incus_query(["profile", "device", "get", "default", "root", "pool"])
+    if root is None or (root.returncode == 0 and root.stdout.strip()):
+        return
+    pools = _incus_query(["storage", "list", "--format=json"])
+    if pools is None or pools.returncode != 0:
+        return  # Can't check — proceed and let `incus launch` report the problem
+    try:
+        if json.loads(pools.stdout or "[]"):
+            return
+    except json.JSONDecodeError:
+        return
 
     click.echo("Incus is installed but not initialized (no storage pool).")
     click.echo("  Running: incus admin init --auto")
