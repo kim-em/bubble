@@ -1948,7 +1948,7 @@ class TestRepositoryIdPaths:
         assert rw("/repositories/abc/pulls", "abc", "o", "r") is None
         assert rw("/repos/o/r/pulls", "1256881326", "o", "r") is None
 
-    def _handler(self, path, graphql=None):
+    def _handler(self, path, graphql=None, rest_api=True):
         """A handler for `path` that records what it would forward. Without `graphql` the id
         lookup is stubbed to resolve the scoped id; with it the lookup is the real one and only
         GitHub's answer to the GraphQL query is stubbed."""
@@ -1956,7 +1956,7 @@ class TestRepositoryIdPaths:
             "GET",
             path,
             headers={"X-Bubble-Token": "valid-token"},
-            token_info={"container": "c1", "owner": "owner", "repo": "repo", "rest_api": True},
+            token_info={"container": "c1", "owner": "owner", "repo": "repo", "rest_api": rest_api},
         )
         if graphql is None:
             handler._get_repo_database_id = lambda owner, repo, container: ("1256881326", None)
@@ -1996,6 +1996,15 @@ class TestRepositoryIdPaths:
         return query
 
     _RESOLVED = {"data": {"repository": {"databaseId": 1256881326}}}
+
+    def test_rest_disabled_container_is_refused_before_any_lookup(self):
+        github = self._github(self._RESOLVED)
+        handler = self._handler(
+            "/repositories/1256881326/pulls/1/comments?page=2", github, rest_api=False
+        )
+        handler._proxy_request("GET")
+        assert handler._responses == [403]
+        assert handler._forwarded == [] and github.calls == []
 
     def test_real_lookup_resolves_once_and_forwards(self):
         github = self._github(self._RESOLVED)

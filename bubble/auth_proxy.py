@@ -967,6 +967,13 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
         # headers hand a paginating client. Only the scoped repository's id is accepted;
         # the path is rewritten to the owner/name form and validated like any other.
         if _REPOSITORY_ID_PATH_RE.match(path):
+            if not rest_api:
+                # Refuse before the id lookup, which spends the host token on GitHub.
+                self._send_error(403, "REST API access not enabled")
+                logger.info(
+                    "BLOCKED %s %s container=%s reason=rest_disabled", method, path, container
+                )
+                return
             repo_id, lookup_error = self._get_repo_database_id(owner, repo, container)
             if lookup_error:
                 # No verdict on the requested id: answer with the retryable status (429/502),
