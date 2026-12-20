@@ -73,6 +73,7 @@ class FakeRuntime(I.IncusRuntime):
         self.stopping_polls = stopping_polls  # polls during Incus's post-failure "stop"
         self.running_after_failed_start = running_after_failed_start
         self.instance_idmap = ""
+        self.privileged = ""
         self.calls = []
         self.remotes = LOCAL if remotes is None else remotes
         self.passwd = passwd
@@ -97,6 +98,8 @@ class FakeRuntime(I.IncusRuntime):
         if args[:2] == ["query", "/1.0"]:
             return json.dumps({"environment": self.server})
         if args[:3] == ["config", "get", "--expanded"]:
+            if args[-1] == "security.privileged":
+                return self.privileged
             return self.effective
         if args[:2] == ["config", "get"]:
             return self.instance_idmap
@@ -250,6 +253,7 @@ def test_maps_onto_the_real_container_user(operator):
         "query /1.0",
         "init",
         "file pull",
+        "config get",
         "config get",
         "config set",
         "start",
@@ -418,8 +422,9 @@ def test_ambiguous_maps_are_left_alone(existing):
 @pytest.mark.parametrize(
     "server",
     [
-        {"server_clustered": True, "server_name": "thishost"},
-        {"server_clustered": False, "server_name": "some-vm"},
+        {"server_clustered": True, "server_name": "thishost", "server_pid": 4242},
+        {"server_clustered": False, "server_name": "some-vm", "server_pid": 4242},
+        {"server_clustered": False, "server_name": "thishost", "server_pid": 4343},
         {},
     ],
 )
@@ -531,7 +536,36 @@ def test_out_of_range_container_ids_are_not_mapped(operator, passwd):
 
 
 def test_subid_comments_are_ignored():
-    assert I._subid_allows("root:1005:1 # bubble\n", 1005)
+    assert I._subid_allows("root:1005:1# bubble\n# root:2000:1\n", 1005)
+    assert not I._subid_allows("# root:2000:1\n", 2000)
+
+
+@pytest.mark.parametrize(
+    "text, wanted, allowed",
+    [
+        ("root:1005:1 # bubble\n", 1005, False),  # Incus does not trim: " " fails ParseUint
+        ("root:1005: 1\n", 1005, False),
+        ("ROOT:1005:1\n", 1005, True),  # owners compare case-insensitively
+        ("root:1005:1:extra\n", 1005, True),  # extra fields are ignored
+        ("root:0001005:1\n", 1005, True),  # leading zeros parse
+        ("root:1005:0\n0:1005:1\n", 1005, False),  # a zero-length root line still selects root
+        ("root:1005:1\nbogus\n", 1005, False),  # a short line: Incus rejects the whole file
+        ("root:1005:1\n   \n", 1005, False),  # so is a line of spaces
+        ("root:1005:1\n\n", 1005, True),  # but not an empty line
+        ("root:1005:4294967296\n", 1005, False),
+        ("root:1005:" + "0" * 30 + "1\n", 1005, True),
+    ],
+)
+def test_subid_parsing_matches_incus(text, wanted, allowed):
+    assert I._subid_allows(text, wanted) is allowed
+
+
+def test_privileged_container_is_not_mapped(operator, capsys):
+    rt = FakeRuntime()
+    rt.privileged = "true"
+    rt.launch("c", "img", map_user=True)
+    assert rt.idmap_set() == [] and rt.calls[-1] == ["start", "c"]
+    assert "privileged container" in capsys.readouterr().out
 
 
 def test_unset_whose_response_was_lost(operator, monkeypatch):

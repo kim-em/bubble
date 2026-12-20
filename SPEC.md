@@ -208,9 +208,12 @@ Given a target, bare repo path, and image name:
      privileged groups (incus-admin, sudo, docker, the Incus socket's group, ...)
      are never mapped. An existing map (a profile's) is extended, not replaced;
      only incus-user's identity lines for the operator's ids are overridden.
-   - Otherwise, or when Incus rejects the map (at `config set` or at start), the
-     container is launched unmapped, as before, and bubble says why; the operator's
-     files then belong to nobody inside. Without the subid lines, bubble prints them.
+   - Otherwise, when the container is privileged (`security.privileged` from a
+     profile), or when Incus rejects the map (at `config set` or at start), the
+     container is launched without bubble's map, as before, and bubble says why; the
+     operator's files then have whatever ownership the profile gives (nobody, without
+     a profile map). Without the subid lines, bubble says so, and names the lines to
+     add for a file that already gives `root` a base range.
    - Disk devices are always plain mounts, never `shift=true`: a shifted mount
      makes container root host root on it, and would undo the map.
 2. Wait for it to be ready (exec-able + network)

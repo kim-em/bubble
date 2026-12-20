@@ -174,23 +174,41 @@ _SUBUID = "/etc/subuid"
 _SUBGID = "/etc/subgid"
 
 
+def _subid_number(text: str) -> int | None:
+    """An unsigned 32-bit decimal as Go's strconv.ParseUint(text, 10, 32) reads it, else None."""
+    if not (text.isascii() and text.isdigit()) or len(text.lstrip("0")) > 10:
+        return None
+    value = int(text)
+    return value if value < 2**32 else None
+
+
 def _root_subid_ranges(text: str, owner: str | None = None) -> list[tuple[int, int]]:
-    """root's (start, count) ranges in an /etc/subuid or /etc/subgid text, read as Incus does:
-    the lines for `root`, or, only when there are none, the lines for `0` (*owner* forces one
-    spelling). Unsigned 32-bit decimals; other lines are ignored."""
+    """root's (start, count) ranges in an /etc/subuid or /etc/subgid text, read as Incus does
+    (shared/idmap getFromShadow): the text before any `#`; owners compared case-insensitively;
+    at least three `:` fields; start and count unsigned 32-bit decimals, untrimmed, else the
+    line is skipped. The lines for `root` count, or, only when there are none (a zero-length
+    one counts as one), the lines for `0`; *owner* forces one spelling. A non-empty line with
+    fewer than three fields makes Incus reject the whole file, so it delegates nothing."""
     by_owner: dict[str, list[tuple[int, int]]] = {"root": [], "0": []}
     for line in text.splitlines():
-        parts = line.partition("#")[0].strip().split(":")
-        if len(parts) != 3 or parts[0] not in by_owner:
+        content = line.split("#", 1)[0]
+        if not content:
             continue
-        if not all(p.isascii() and p.isdigit() and len(p) <= 10 for p in parts[1:]):
+        parts = content.split(":")
+        if len(parts) < 3:
+            return []
+        name = parts[0].lower()
+        if name not in by_owner:
             continue
-        start, count = int(parts[1]), int(parts[2])
-        if start < 2**32 and 0 < count < 2**32:
-            by_owner[parts[0]].append((start, count))
+        start, count = _subid_number(parts[1]), _subid_number(parts[2])
+        if start is None or count is None:
+            continue
+        by_owner[name].append((start, count))
     if owner is not None:
-        return by_owner[owner]
-    return by_owner["root"] or by_owner["0"]
+        ranges = by_owner[owner]
+    else:
+        ranges = by_owner["root"] or by_owner["0"]
+    return [(start, count) for start, count in ranges if count > 0]
 
 
 def _subid_allows(text: str, wanted: int) -> bool:
@@ -588,6 +606,20 @@ class IncusRuntime(ContainerRuntime):
         if ids is None or 0 in ids:
             return False
         wanted = [("uid", uid, ids[0]), ("gid", gid, ids[1])]
+        try:
+            privileged = self._run(
+                ["config", "get", "--expanded", self._q(name), "security.privileged"]
+            )
+        except IncusError as e:
+            _notice(f"files you mount into {name} are not mapped onto its user: {_error_detail(e)}")
+            return False
+        if privileged.strip().lower() in ("true", "1", "yes", "on"):
+            # Incus builds no idmap for a privileged container, so raw.idmap would do nothing.
+            _notice(
+                f"{name} is a privileged container (security.privileged, from a profile), so "
+                "bubble does not map your ids onto its user; its profile decides file ownership."
+            )
+            return False
         try:
             existing = self._run(["config", "get", "--expanded", self._q(name), "raw.idmap"])
             merged = _merge_idmap(existing, wanted)
