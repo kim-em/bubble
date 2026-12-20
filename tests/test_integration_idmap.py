@@ -120,10 +120,13 @@ def _delegated(uid, gid):
 
 def _live_map(name):
     """The idmap the running container really has: (is_uid, is_gid, host, ns, range)."""
-    raw = _incus("config", "get", name, "volatile.last_state.idmap").strip()
-    return [
+    raw = _incus("config", "get", name, "volatile.idmap.current").strip()
+    print(f"volatile.idmap.current={raw}")
+    entries = [
         (e["Isuid"], e["Isgid"], e["Hostid"], e["Nsid"], e["Maprange"]) for e in json.loads(raw)
     ]
+    assert entries, f"{name} has no idmap"
+    return entries
 
 
 def _assert_no_host_root(name):
@@ -185,7 +188,14 @@ def test_operator_files_belong_to_the_container_user(runtime, launched, operator
     _no_shift(name)
     _assert_no_host_root(name)
     live = _live_map(name)
-    assert (True, False, uid, cuid, 1) in live and (False, True, gid, cgid, 1) in live
+
+    def maps(is_uid, host_id, ns_id):
+        return any(
+            (u if is_uid else g) and h <= host_id < h + n and ns + (host_id - h) == ns_id
+            for u, g, h, ns, n in live
+        )
+
+    assert maps(True, uid, cuid) and maps(False, gid, cgid), live
     assert "sudo tee" not in output
     assert _sh(runtime, name, "stat -c %u:%g /mnt/op/secret") == f"{cuid}:{cgid}"
     assert _sh(runtime, name, "cat /mnt/op/secret", user="user") == "operator only"
