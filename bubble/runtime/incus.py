@@ -5,6 +5,7 @@ from __future__ import annotations
 import grp
 import json
 import os
+import platform
 import pwd
 import socket
 import subprocess
@@ -116,19 +117,34 @@ def _parse_idmap(value: str) -> list[tuple[str, tuple[str, ...], int, int, int]]
 def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | None:
     """The raw.idmap that maps each (kind, host id, container id) in *wanted* onto *existing*
     (the instance's effective map, often a profile's), or None when *existing* already maps
-    all of *wanted*.
+    all of *wanted*. Raises _IdmapConflict whenever the outcome is not obvious, and bubble then
+    leaves the map alone.
 
-    Lines of *existing* are kept verbatim and in order (Incus resolves overlaps by order and
-    treats a `both` line as one entry). One kind of line is replaced: a single-id identity
-    line for one of our host ids (`uid N N` or `gid N N`), which is what incus-user writes into
-    a restricted project's default profile for its owner, whose `user` is not N inside. Any
-    other line that touches our host id or `user`'s id raises _IdmapConflict: that map is
-    somebody's deliberate choice, and bubble leaves it alone."""
+    An empty map gets our lines. A map whose every line is a single-id identity line for one
+    of our host ids (`uid N N`, `gid M M`) is replaced: that is exactly what incus-user writes
+    into a restricted project's default profile for its owner, whose `user` is not N inside.
+    Otherwise *existing* is kept verbatim and in order and our lines are appended, but only if
+    no entry overlaps another (Incus resolves overlaps by order and splits entries, so the
+    text would not say what is mapped) and none touches our host ids or `user`'s ids, unless
+    it maps them exactly as wanted."""
     entries = _parse_idmap(existing)
-    kept = []
-    covered = set()
+    hosts = {(kind, host) for kind, host, _ in wanted}
+    if entries and all(
+        size == 1 and host == ns and len(kinds) == 1 and (kinds[0], host) in hosts
+        for _, kinds, host, ns, size in entries
+    ):
+        entries = []
     for i, (line, kinds, host, ns, size) in enumerate(entries):
-        replace = False
+        for other_line, other_kinds, o_host, o_ns, o_size in entries[i + 1 :]:
+            if set(kinds) & set(other_kinds) and (
+                host < o_host + o_size
+                and o_host < host + size
+                or ns < o_ns + o_size
+                and o_ns < ns + size
+            ):
+                raise _IdmapConflict(f"its raw.idmap lines {line!r} and {other_line!r} overlap")
+    covered = set()
+    for line, kinds, host, ns, size in entries:
         for want in wanted:
             want_kind, want_host, want_ns = want
             if want_kind not in kinds:
@@ -136,30 +152,16 @@ def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | Non
             has_host = host <= want_host < host + size
             if has_host and ns + (want_host - host) == want_ns:
                 covered.add(want)
-            elif has_host and size == 1 and host == ns and kinds == (want_kind,):
-                replace = True
             elif has_host or ns <= want_ns < ns + size:
                 raise _IdmapConflict(
                     f"its raw.idmap line {line!r} already maps {want_kind} {want_host} or "
                     f"{want_kind} {want_ns} differently"
                 )
-        if replace and any(
-            other_i != i
-            and line_kinds == kinds
-            and o_host <= host < o_host + o_size
-            or other_i != i
-            and kinds[0] in line_kinds
-            and o_ns <= ns < o_ns + o_size
-            for other_i, (_, line_kinds, o_host, o_ns, o_size) in enumerate(entries)
-        ):
-            # Dropping the identity line would let another line decide what N is inside.
-            raise _IdmapConflict(f"its raw.idmap line {line!r} overrides another line")
-        if not replace:
-            kept.append(line)
     if covered == set(wanted):
         return None
-    kept += [f"{kind} {host} {ns}" for kind, host, ns in wanted if (kind, host, ns) not in covered]
-    return "\n".join(kept)
+    lines = [line for line, *_ in entries]
+    lines += [f"{kind} {host} {ns}" for kind, host, ns in wanted if (kind, host, ns) not in covered]
+    return "\n".join(lines)
 
 
 _SUBUID = "/etc/subuid"
@@ -178,6 +180,21 @@ def _subid_allows(text: str, wanted: int) -> bool:
             continue
         if start <= wanted < start + count:
             return True
+    return False
+
+
+def _subid_has_root_range(path: str) -> bool:
+    """Whether a subid file gives root a range of at least 65536 ids (Incus's base map)."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    for line in lines:
+        parts = line.partition("#")[0].strip().split(":")
+        if len(parts) == 3 and parts[0] in ("root", "0") and parts[2].isdigit():
+            if int(parts[2]) >= 65536:
+                return True
     return False
 
 
@@ -231,7 +248,10 @@ def _privileged_gids() -> set[int]:
             gids.add(grp.getgrnam(name).gr_gid)
         except KeyError:
             pass
-    for path in (*_INCUS_SOCKETS, os.environ.get("INCUS_SOCKET") or ""):
+    extra = [os.environ.get("INCUS_SOCKET") or ""]
+    if os.environ.get("INCUS_DIR"):
+        extra.append(os.path.join(os.environ["INCUS_DIR"], "unix.socket"))
+    for path in (*_INCUS_SOCKETS, *extra):
         if not path:
             continue
         try:
@@ -408,7 +428,7 @@ class IncusRuntime(ContainerRuntime):
         the instance on another member) and is named after this host (a standalone daemon
         reports its hostname, so a socket forwarded from a VM, for instance via INCUS_SOCKET,
         does not pass). Anything uncertain counts as not local. Cached."""
-        if self._remote:
+        if self._remote or platform.system() != "Linux":
             return False
         if self._daemon_local is None:
             try:
@@ -466,13 +486,17 @@ class IncusRuntime(ContainerRuntime):
             return None
         missing = _subid_missing(*ids)
         if missing:
-            adds = " && ".join(f"echo 'root:{i}:1' | sudo tee -a {path}" for path, i in missing)
-            _notice(
+            message = (
                 "files you mount into the container will belong to nobody inside it, because "
                 f"{' and '.join(path for path, _ in missing)} do not let Incus map your ids "
-                "onto the container's user. To allow it:\n"
-                f"  {adds} && sudo systemctl restart incus"
+                "onto the container's user."
             )
+            if all(_subid_has_root_range(path) for path, _ in missing):
+                # Only appended to a file that already gives root its base range: a file
+                # created with nothing but this line would leave Incus with no range at all.
+                adds = " && ".join(f"echo 'root:{i}:1' | sudo tee -a {path}" for path, i in missing)
+                message += f" To allow it:\n  {adds}"
+            _notice(message)
             return None
         return ids
 
@@ -521,7 +545,7 @@ class IncusRuntime(ContainerRuntime):
             try:
                 applied = self._run(["config", "get", self._q(name), "raw.idmap"]) == merged
             except IncusError:
-                applied = False
+                applied = True  # unknown: treat as set, so a failed start is undone
             if not applied:
                 _notice(
                     f"files you mount into {name} are not mapped onto its user: {_error_detail(e)}"

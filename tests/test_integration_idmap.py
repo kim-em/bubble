@@ -90,9 +90,13 @@ def _sh(runtime, name, script, user=None):
 
 
 def _sh_fails(runtime, name, script, user=None):
+    """Whether *script* is refused with a permission error (and only that: a transport or
+    other failure is an error, not a pass)."""
+    _sh(runtime, name, "true", user)  # the container itself answers
     try:
         _sh(runtime, name, script, user)
-    except RuntimeError:
+    except RuntimeError as e:
+        assert "Permission denied" in str(e), e
         return True
     return False
 
@@ -110,7 +114,12 @@ def _no_shift(name):
     assert _incus("config", "device", "get", name, "opdir", "shift").strip() == ""
 
 
-def _delegated(uid, gid):
+def _undelegated(uid, gid):
+    """Neither id is delegated (each checked on its own)."""
+    return not _delegated(uid, uid, only="uid") and not _delegated(gid, gid, only="gid")
+
+
+def _delegated(uid, gid, only=None):
     """Whether root's lines in /etc/subuid and /etc/subgid cover the ids, parsed here
     independently of bubble's own helper."""
 
@@ -124,6 +133,10 @@ def _delegated(uid, gid):
                         return True
         return False
 
+    if only == "uid":
+        return covers("/etc/subuid", uid)
+    if only == "gid":
+        return covers("/etc/subgid", gid)
     return covers("/etc/subuid", uid) and covers("/etc/subgid", gid)
 
 
@@ -160,7 +173,7 @@ def _assert_no_host_root(runtime, name):
 @pytest.mark.skipif(MODE != "", reason="default-host checks")
 def test_default_host_launches_as_master(runtime, launched, operator_dir):
     name, output = launched
-    assert not _delegated(*_operator_ids()), "the default-host job must not delegate the ids"
+    assert _undelegated(*_operator_ids()), "the default-host job must not delegate the ids"
     assert _incus("config", "get", name, "raw.idmap").strip() == ""
     _assert_no_host_root(runtime, name)
     _no_shift(name)
@@ -177,7 +190,7 @@ def test_default_host_launches_as_master(runtime, launched, operator_dir):
 def test_refused_map_falls_back_to_a_plain_launch(runtime, base_alias, monkeypatch, capsys):
     """Pretend the subid files allow the map although they do not. Incus then fails the start
     (newuidmap refuses), and bubble must undo the map and start the container plainly."""
-    assert not _delegated(*_operator_ids()), "the default-host job must not delegate the ids"
+    assert _undelegated(*_operator_ids()), "the default-host job must not delegate the ids"
     monkeypatch.setattr(I, "_subid_missing", lambda uid, gid: [])
     name = f"ci-idmap-{uuid.uuid4().hex[:8]}"
     try:

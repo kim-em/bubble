@@ -143,6 +143,7 @@ def operator(monkeypatch, tmp_path):
         monkeypatch.setattr(I, "_SUBUID", str(su))
         monkeypatch.setattr(I, "_SUBGID", str(sg))
         monkeypatch.setattr(I.socket, "gethostname", lambda: "thishost")
+        monkeypatch.setattr(I.platform, "system", lambda: "Linux")
         monkeypatch.setattr(I, "_privileged_gids", lambda: {0, 995})
 
     setup()
@@ -374,10 +375,23 @@ def test_subid_parser():
 
 
 def test_lines_are_kept_verbatim_and_in_order():
-    existing = "uid 5000-5009 6000-6009\nboth 7000 7000\ngid 1005 1005"
+    existing = "uid 5000-5009 6000-6009\nboth 7000 7000"
     assert I._merge_idmap(existing, [("uid", 1005, 1001), ("gid", 1005, 1001)]) == (
         "uid 5000-5009 6000-6009\nboth 7000 7000\nuid 1005 1001\ngid 1005 1001"
     )
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "uid 5000 5000\ngid 1005 1005",  # identity lines, but not only ours: not incus-user's
+        "both 2000-2002 1000-1002\nuid 4000 1001",  # overlapping lines: Incus splits them
+        "uid 10 20\nuid 30 20",
+    ],
+)
+def test_ambiguous_maps_are_left_alone(existing):
+    with pytest.raises(I._IdmapConflict):
+        I._merge_idmap(existing, [("uid", 1005, 1001), ("gid", 1005, 1001)])
 
 
 # --- Locality, subid authorization, privileged groups (second-opinion findings) --------------
@@ -403,7 +417,9 @@ def test_missing_subid_files_do_not_authorize(operator, monkeypatch, tmp_path, c
     rt = FakeRuntime()
     rt.launch("c", "img", map_user=True)
     assert rt.calls[-1] == ["launch", "img", "c"] and rt.idmap_set() == []
-    assert "root:1005:1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # No append command: a subid file holding only that line would leave Incus no base range.
+    assert "do not let Incus map" in out and "tee" not in out
 
 
 def test_privileged_primary_group_is_never_mapped(operator, capsys):
@@ -482,3 +498,44 @@ def test_out_of_range_container_ids_are_not_mapped(operator, passwd):
 
 def test_subid_comments_are_ignored():
     assert I._subid_allows("root:1005:1 # bubble\n", 1005)
+
+
+def test_unset_whose_response_was_lost(operator, monkeypatch):
+    monkeypatch.setattr(I.time, "sleep", lambda s: None)
+
+    class LostUnset(FakeRuntime):
+        def _run(self, args, check=True, capture=True):
+            if args[:2] == ["config", "unset"] and not getattr(self, "lost", False):
+                self.lost = True
+                self.calls.append(list(args))
+                self.instance_idmap = ""  # applied by the daemon...
+                raise _err(args, "Error: EOF")  # ...but the client never heard
+            return super()._run(args, check, capture)
+
+    rt = LostUnset(start_errors=1)
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls.count(["config", "unset", "c", "raw.idmap"]) == 1
+    assert rt.calls[-1] == ["start", "c"]
+
+
+def test_unknown_set_outcome_is_undone_if_start_fails(operator):
+    class Unknown(FakeRuntime):
+        def _run(self, args, check=True, capture=True):
+            if args[:2] == ["config", "get"] and args[2] != "--expanded":
+                if any(c[:2] == ["config", "set"] for c in self.calls) and not any(
+                    c[:1] == ["start"] for c in self.calls
+                ):
+                    self.calls.append(list(args))
+                    raise _err(args, "Error: EOF")
+            return super()._run(args, check, capture)
+
+    rt = Unknown(set_error="Error: EOF", set_applies=True, start_errors=1)
+    rt.launch("c", "img", map_user=True)
+    assert ["config", "unset", "c", "raw.idmap"] in rt.calls
+
+
+def test_non_linux_never_maps(operator, monkeypatch):
+    monkeypatch.setattr(I.platform, "system", lambda: "Darwin")
+    rt = FakeRuntime()
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls == [["launch", "img", "c"]]

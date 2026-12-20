@@ -90,6 +90,7 @@ jobs:
         run: |
           cat /etc/subuid /etc/subgid; id
           if grep -qE "^(root|0):$(id -u):" /etc/subuid; then exit 1; fi
+          if grep -qE "^(root|0):$(id -g):" /etc/subgid; then exit 1; fi
           pytest -v -rsP -m integration tests/test_integration_idmap.py
 
       - name: Delegate the runner's uid and gid to root
