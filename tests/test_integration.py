@@ -8,10 +8,12 @@ Mark: @pytest.mark.integration
 Skip locally with: pytest -m "not integration"
 """
 
+import os
 import uuid
 
 import pytest
 
+from bubble.images.builder import desired_image_alias
 from bubble.network import apply_allowlist, remove_allowlist
 from bubble.runtime.incus import IncusRuntime
 
@@ -34,16 +36,21 @@ def runtime():
 
 @pytest.fixture(scope="session")
 def _check_base_image(runtime):
-    """Skip all integration tests if base image isn't built."""
-    if not runtime.image_exists("base"):
-        pytest.skip("base image not built")
+    """The base image's build-keyed alias; skip (fail under CI) if it isn't built."""
+    alias = desired_image_alias(runtime, "base")
+    if not runtime.image_exists(alias):
+        message = f"base image not built (no image {alias!r})"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
+    return alias
 
 
 @pytest.fixture
 def container(runtime, _check_base_image):
     """Launch a fresh container from base, delete on teardown."""
     name = f"ci-test-{uuid.uuid4().hex[:8]}"
-    runtime.launch(name, "base")
+    runtime.launch(name, _check_base_image)
     # Wait for container to be ready
     for _ in range(15):
         try:
@@ -270,7 +277,7 @@ class TestContainerLifecycle:
         """Can launch a container, execute commands, and delete it."""
         name = f"ci-test-lifecycle-{uuid.uuid4().hex[:8]}"
         try:
-            runtime.launch(name, "base")
+            runtime.launch(name, _check_base_image)
             output = runtime.exec(name, ["echo", "hello"])
             assert "hello" in output
         finally:
