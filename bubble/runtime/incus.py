@@ -81,10 +81,13 @@ class _IdmapConflict(ValueError):
 
 
 def _parse_id_range(text: str) -> tuple[int, int]:
-    low, _, high = text.partition("-")
+    """`N` or `N-M` as Incus reads it (unsigned 32-bit decimal ids)."""
+    low, sep, high = text.partition("-")
+    if not (low.isascii() and low.isdigit()) or (sep and not (high.isascii() and high.isdigit())):
+        raise ValueError(text)
     start = int(low)
-    end = int(high) if high else start
-    if start < 0 or end < start:
+    end = int(high) if sep else start
+    if not start <= end < 2**32:
         raise ValueError(text)
     return start, end
 
@@ -93,10 +96,10 @@ def _parse_idmap(value: str) -> list[tuple[str, tuple[str, ...], int, int, int]]
     """raw.idmap as (line, kinds, host start, container start, size) entries; `both` has the
     kinds uid and gid. Raises _IdmapConflict for anything Incus would not parse."""
     entries = []
-    for line in value.splitlines():
-        parts = line.split()
-        if not parts:
+    for line in value.split("\n"):
+        if line == "":
             continue
+        parts = line.split(" ")  # as Incus does: other whitespace is an invalid line
         try:
             if len(parts) != 3 or parts[0] not in ("uid", "gid", "both"):
                 raise ValueError(line)
@@ -106,7 +109,7 @@ def _parse_idmap(value: str) -> list[tuple[str, tuple[str, ...], int, int, int]]
         except ValueError:
             raise _IdmapConflict(f"cannot read the raw.idmap line {line.strip()!r}") from None
         kinds = ("uid", "gid") if parts[0] == "both" else (parts[0],)
-        entries.append((line.strip(), kinds, h0, n0, h1 - h0 + 1))
+        entries.append((line, kinds, h0, n0, h1 - h0 + 1))
     return entries
 
 
@@ -121,16 +124,18 @@ def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | Non
     a restricted project's default profile for its owner, whose `user` is not N inside. Any
     other line that touches our host id or `user`'s id raises _IdmapConflict: that map is
     somebody's deliberate choice, and bubble leaves it alone."""
+    entries = _parse_idmap(existing)
     kept = []
     covered = set()
-    for line, kinds, host, ns, size in _parse_idmap(existing):
+    for i, (line, kinds, host, ns, size) in enumerate(entries):
         replace = False
-        for want_kind, want_host, want_ns in wanted:
+        for want in wanted:
+            want_kind, want_host, want_ns = want
             if want_kind not in kinds:
                 continue
             has_host = host <= want_host < host + size
             if has_host and ns + (want_host - host) == want_ns:
-                covered.add(want_kind)
+                covered.add(want)
             elif has_host and size == 1 and host == ns and kinds == (want_kind,):
                 replace = True
             elif has_host or ns <= want_ns < ns + size:
@@ -138,11 +143,22 @@ def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | Non
                     f"its raw.idmap line {line!r} already maps {want_kind} {want_host} or "
                     f"{want_kind} {want_ns} differently"
                 )
+        if replace and any(
+            other_i != i
+            and line_kinds == kinds
+            and o_host <= host < o_host + o_size
+            or other_i != i
+            and kinds[0] in line_kinds
+            and o_ns <= ns < o_ns + o_size
+            for other_i, (_, line_kinds, o_host, o_ns, o_size) in enumerate(entries)
+        ):
+            # Dropping the identity line would let another line decide what N is inside.
+            raise _IdmapConflict(f"its raw.idmap line {line!r} overrides another line")
         if not replace:
             kept.append(line)
-    if covered == {kind for kind, _, _ in wanted}:
+    if covered == set(wanted):
         return None
-    kept += [f"{kind} {host} {ns}" for kind, host, ns in wanted if kind not in covered]
+    kept += [f"{kind} {host} {ns}" for kind, host, ns in wanted if (kind, host, ns) not in covered]
     return "\n".join(kept)
 
 
@@ -153,7 +169,7 @@ _SUBGID = "/etc/subgid"
 def _subid_allows(text: str, wanted: int) -> bool:
     """Whether an /etc/subuid or /etc/subgid text delegates *wanted* to root (the Incus daemon)."""
     for line in text.splitlines():
-        parts = line.strip().split(":")
+        parts = line.partition("#")[0].strip().split(":")
         if len(parts) != 3 or parts[0] not in ("root", "0"):
             continue
         try:
@@ -201,7 +217,11 @@ _PRIVILEGED_GROUPS = frozenset(
         "systemd-journal",
     }
 )
-_INCUS_SOCKETS = ("/var/lib/incus/unix.socket", "/run/incus/unix.socket")
+_INCUS_SOCKETS = (
+    "/var/lib/incus/unix.socket",
+    "/run/incus/unix.socket",
+    "/var/snap/incus/common/incus/unix.socket",
+)
 
 
 def _privileged_gids() -> set[int]:
@@ -211,7 +231,9 @@ def _privileged_gids() -> set[int]:
             gids.add(grp.getgrnam(name).gr_gid)
         except KeyError:
             pass
-    for path in _INCUS_SOCKETS:
+    for path in (*_INCUS_SOCKETS, os.environ.get("INCUS_SOCKET") or ""):
+        if not path:
+            continue
         try:
             gids.add(os.stat(path).st_gid)
         except OSError:
@@ -347,7 +369,7 @@ class IncusRuntime(ContainerRuntime):
             if not self._unmap_after_failed_start(name):
                 return self._get_info(name)
             _notice(
-                f"{name} did not start with your ids mapped ({_error_detail(e)}); started it "
+                f"{name} did not start with your ids mapped ({_error_detail(e)}); starting it "
                 "without the mapping, so files you mount in belong to nobody."
             )
             self._run(["start", self._q(name)])
@@ -363,7 +385,9 @@ class IncusRuntime(ContainerRuntime):
             try:
                 if self._instance_status(name) == "Running":
                     return False
-                self._run(["config", "unset", self._q(name), "raw.idmap"])
+                # Checked each time: an unset whose response was lost has still happened.
+                if self._run(["config", "get", self._q(name), "raw.idmap"]):
+                    self._run(["config", "unset", self._q(name), "raw.idmap"])
                 return True
             except IncusError:
                 if time.monotonic() > deadline:
@@ -371,7 +395,7 @@ class IncusRuntime(ContainerRuntime):
                 time.sleep(1)
 
     def _instance_status(self, name: str) -> str:
-        data = self._run_json(["list", self._q(name)])
+        data = self._run_json(["list", "--fast", self._q(name)])
         for c in data if isinstance(data, list) else []:
             if c.get("name") == name.split(":", 1)[-1]:
                 return c.get("status") or ""
@@ -460,10 +484,10 @@ class IncusRuntime(ContainerRuntime):
         for line in passwd.splitlines():
             parts = line.split(":")
             if len(parts) >= 4 and parts[0] == "user":
-                try:
-                    return int(parts[2]), int(parts[3])
-                except ValueError:
-                    return None
+                ids = parts[2], parts[3]
+                if all(i.isascii() and i.isdigit() and 0 < int(i) < 2**32 - 1 for i in ids):
+                    return int(ids[0]), int(ids[1])
+                return None
         return None
 
     def _set_user_idmap(self, name: str, uid: int, gid: int) -> bool:
@@ -472,7 +496,7 @@ class IncusRuntime(ContainerRuntime):
         was left as created (already mapped by a profile, or not mappable, with a notice)."""
         try:
             ids = self._container_user_ids(name)
-        except IncusError as e:
+        except (IncusError, UnicodeDecodeError) as e:
             _notice(
                 f"could not read /etc/passwd from {name} ({_error_detail(e)}), so files you "
                 "mount into it are not mapped onto its user."

@@ -108,7 +108,7 @@ class FakeRuntime(I.IncusRuntime):
             return ""
         if args[:1] == ["list"]:
             status = "Running" if self.running_after_failed_start else "Stopped"
-            return json.dumps([{"name": args[1], "status": status}])
+            return json.dumps([{"name": args[2], "status": status}])
         if args[:1] == ["start"] and self.start_errors:
             self.start_errors -= 1
             raise _err(args, START_FAILED)
@@ -256,7 +256,7 @@ def test_restricted_project_refusal_starts_unmapped(operator, capsys):
 def test_failed_start_with_the_map_retries_without_it(operator, capsys):
     rt = FakeRuntime(start_errors=1)
     rt.launch("c", "img", map_user=True)
-    calls = [c for c in rt.calls if c[0] != "list"]
+    calls = [c for c in rt.calls if c[0] != "list" and c[:2] != ["config", "get"]]
     assert calls[-3:] == [["start", "c"], ["config", "unset", "c", "raw.idmap"], ["start", "c"]]
     assert "without the mapping" in capsys.readouterr().out
 
@@ -415,12 +415,13 @@ def test_privileged_primary_group_is_never_mapped(operator, capsys):
     assert "privileged group" in out and "root:995" not in out
 
 
-def test_privileged_gids_include_the_incus_socket_group(monkeypatch, tmp_path):
-    sock = tmp_path / "unix.socket"
-    sock.write_text("")
-    monkeypatch.setattr(I, "_INCUS_SOCKETS", (str(sock),))
+def test_privileged_gids_include_the_incus_socket_group(monkeypatch):
+    monkeypatch.setattr(I, "_INCUS_SOCKETS", ("/fake/unix.socket",))
     monkeypatch.setattr(I, "_PRIVILEGED_GROUPS", frozenset())
-    assert I._privileged_gids() == {0, sock.stat().st_gid}
+    monkeypatch.setenv("INCUS_SOCKET", "/fake/other.socket")
+    gids = {"/fake/unix.socket": 4242, "/fake/other.socket": 4343}
+    monkeypatch.setattr(I.os, "stat", lambda p: types.SimpleNamespace(st_gid=gids[p]))
+    assert I._privileged_gids() == {0, 4242, 4343}
 
 
 # --- Ambiguous failures ---------------------------------------------------------------------
@@ -445,3 +446,39 @@ def test_container_running_after_a_failed_start_is_kept(operator):
     rt = FakeRuntime(start_errors=1, running_after_failed_start=True)
     rt.launch("c", "img", map_user=True)
     assert ["config", "unset", "c", "raw.idmap"] not in rt.calls
+
+
+def test_unset_already_done_is_not_repeated(operator):
+    # An unset whose response was lost: the key is gone, so no second unset (which Incus
+    # would refuse with "not currently set").
+    rt = FakeRuntime(start_errors=1)
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls.count(["config", "unset", "c", "raw.idmap"]) == 1
+
+
+@pytest.mark.parametrize(
+    "existing",
+    ["uid 1000- 1000-", "uid +1005 1001", "uid 1_000 1_000", "uid 4294967296 1", "uid\t5 5"],
+)
+def test_parser_is_as_strict_as_incus(existing):
+    with pytest.raises(I._IdmapConflict):
+        I._parse_idmap(existing)
+
+
+def test_identity_line_overriding_a_range_is_not_dropped():
+    existing = "uid 2000-2020 1002-1022\nuid 1005 1005"
+    with pytest.raises(I._IdmapConflict):
+        I._merge_idmap(existing, [("uid", 1005, 1001), ("gid", 1005, 1001)])
+
+
+@pytest.mark.parametrize(
+    "passwd", ["user:x:-1:1001::/h:/bin/sh\n", "user:x:4294967295:1001::/h:/bin/sh\n"]
+)
+def test_out_of_range_container_ids_are_not_mapped(operator, passwd):
+    rt = FakeRuntime(passwd=passwd)
+    rt.launch("c", "img", map_user=True)
+    assert rt.idmap_set() == [] and rt.calls[-1] == ["start", "c"]
+
+
+def test_subid_comments_are_ignored():
+    assert I._subid_allows("root:1005:1 # bubble\n", 1005)

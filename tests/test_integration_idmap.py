@@ -59,6 +59,15 @@ def operator_dir(tmp_path):
     return d
 
 
+@pytest.fixture(autouse=True)
+def _mappable_operator():
+    """The tests need an operator bubble would map: not root, no privileged primary group."""
+    uid, gid = _operator_ids()
+    assert uid != 0 and gid not in I._privileged_gids(), (
+        f"the CI runner (uid {uid}, primary gid {gid}) is not an operator bubble maps"
+    )
+
+
 @pytest.fixture
 def launched(runtime, base_alias, operator_dir, capsys):
     name = f"ci-idmap-{uuid.uuid4().hex[:8]}"
@@ -129,10 +138,23 @@ def _live_map(name):
     return entries
 
 
-def _assert_no_host_root(name):
+def _kernel_maps(runtime, name):
+    """The container's uid_map and gid_map as the kernel has them: (ns, host, range) lines."""
+    maps = {}
+    for kind in ("uid", "gid"):
+        text = _sh(runtime, name, f"cat /proc/self/{kind}_map")
+        print(f"{kind}_map: {text}")
+        maps[kind] = [tuple(int(x) for x in line.split()) for line in text.splitlines()]
+        assert maps[kind], f"{name} has an empty {kind}_map"
+    return maps
+
+
+def _assert_no_host_root(runtime, name):
     for _, _, host, _, size in _live_map(name):
         assert host > 0, f"host id 0 is mapped into {name}: {_live_map(name)}"
         assert host + size <= 2**32
+    for kind, lines in _kernel_maps(runtime, name).items():
+        assert all(host > 0 for _, host, _ in lines), f"host {kind} 0 is mapped into {name}"
 
 
 @pytest.mark.skipif(MODE != "", reason="default-host checks")
@@ -140,7 +162,7 @@ def test_default_host_launches_as_master(runtime, launched, operator_dir):
     name, output = launched
     assert not _delegated(*_operator_ids()), "the default-host job must not delegate the ids"
     assert _incus("config", "get", name, "raw.idmap").strip() == ""
-    _assert_no_host_root(name)
+    _assert_no_host_root(runtime, name)
     _no_shift(name)
     assert "sudo tee -a /etc/subuid" in output and "root:0:" not in output
     # The operator's files are nobody's inside, as on master.
@@ -168,7 +190,7 @@ def test_refused_map_falls_back_to_a_plain_launch(runtime, base_alias, monkeypat
         assert state == "RUNNING"
         assert idmap == ""
         assert "did not start with your ids mapped" in out
-        _assert_no_host_root(name)
+        _assert_no_host_root(runtime, name)
     finally:
         try:
             runtime.delete(name, force=True)
@@ -186,7 +208,7 @@ def test_operator_files_belong_to_the_container_user(runtime, launched, operator
         f"uid {uid} {cuid}\ngid {gid} {cgid}"
     )
     _no_shift(name)
-    _assert_no_host_root(name)
+    _assert_no_host_root(runtime, name)
     live = _live_map(name)
 
     def maps(is_uid, host_id, ns_id):
@@ -196,6 +218,8 @@ def test_operator_files_belong_to_the_container_user(runtime, launched, operator
         )
 
     assert maps(True, uid, cuid) and maps(False, gid, cgid), live
+    kernel = _kernel_maps(runtime, name)
+    assert (cuid, uid, 1) in kernel["uid"] and (cgid, gid, 1) in kernel["gid"], kernel
     assert "sudo tee" not in output
     assert _sh(runtime, name, "stat -c %u:%g /mnt/op/secret") == f"{cuid}:{cgid}"
     assert _sh(runtime, name, "cat /mnt/op/secret", user="user") == "operator only"
