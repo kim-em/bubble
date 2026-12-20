@@ -88,7 +88,10 @@ class FakeRuntime(I.IncusRuntime):
         if args[:2] == ["file", "pull"]:
             if self.pull_error:
                 raise _err(args, self.pull_error)
-            return self.passwd
+            assert args[3].startswith("/"), "pulled to an absolute path, never to -"
+            with open(args[3], "w") as f:
+                f.write(self.passwd)
+            return ""
         if args[:2] == ["query", "/1.0"]:
             return json.dumps({"environment": self.server})
         if args[:3] == ["config", "get", "--expanded"]:
@@ -155,7 +158,8 @@ def operator(monkeypatch, tmp_path):
         monkeypatch.setattr(I, "_SUBGID", str(sg))
         monkeypatch.setattr(I.socket, "gethostname", lambda: "thishost")
         monkeypatch.setattr(I.platform, "system", lambda: "Linux")
-        monkeypatch.setattr(I, "_privileged_gids", lambda: {0, 995})
+        monkeypatch.setattr(I, "_privileged_gids", lambda sockets=(): {0, 995})
+        monkeypatch.setattr(I, "_is_incusd", lambda pid: True)
 
     setup()
     return setup
@@ -379,7 +383,8 @@ def test_merge_partial_cover():
 
 def test_subid_parser():
     text = "kim:100000:65536\n0:1005:1\nroot:2000:10\nroot:x:1\n"
-    assert I._subid_allows(text, 1005)
+    assert not I._subid_allows(text, 1005)  # root lines exist, so Incus ignores the 0 lines
+    assert I._subid_allows("0:1005:1\n", 1005)
     assert I._subid_allows(text, 2009)
     assert not I._subid_allows(text, 2010)
     assert not I._subid_allows(text, 100000)
@@ -566,3 +571,44 @@ def test_non_linux_never_maps(operator, monkeypatch):
     rt = FakeRuntime()
     rt.launch("c", "img", map_user=True)
     assert rt.calls == [["launch", "img", "c"]]
+
+
+def test_forwarded_socket_without_a_local_incusd_launches_in_one_step(operator, monkeypatch):
+    monkeypatch.setattr(I, "_is_incusd", lambda pid: False)
+    rt = FakeRuntime()
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls[-1] == ["launch", "img", "c"] and rt.idmap_set() == []
+
+
+def test_is_incusd_reads_proc(tmp_path):
+    import os
+
+    assert not I._is_incusd(None) and not I._is_incusd(-1)
+    assert not I._is_incusd(os.getpid())  # pytest, not incusd
+
+
+def test_numeric_root_owner_gets_no_edit_hint(operator, capsys):
+    # Incus reads `0:` lines only when there is no `root:` line: adding one would hide them.
+    operator(subuid="0:1000000:1000000000\n", subgid="0:1000000:1000000000\n")
+    FakeRuntime().launch("c", "img", map_user=True)
+    out = capsys.readouterr().out
+    assert "do not let Incus map" in out and "root:1005:1" not in out
+
+
+def test_root_lines_hide_numeric_lines_like_incus():
+    assert I._root_subid_ranges("0:1005:1\nroot:1000000:65536\n") == [(1000000, 65536)]
+    assert I._root_subid_ranges("0:1005:1\n") == [(1005, 1)]
+
+
+def test_custom_socket_group_from_the_remote_is_privileged(monkeypatch):
+    monkeypatch.setattr(I, "_INCUS_SOCKETS", ())
+    monkeypatch.setattr(I, "_PRIVILEGED_GROUPS", frozenset())
+    monkeypatch.delenv("INCUS_SOCKET", raising=False)
+    monkeypatch.delenv("INCUS_DIR", raising=False)
+    monkeypatch.setattr(I.os, "stat", lambda p: types.SimpleNamespace(st_gid=4545))
+    assert I._privileged_gids(("/srv/incus/admin.socket",)) == {0, 4545}
+
+
+def test_remote_socket_paths_are_recorded(operator):
+    rt = FakeRuntime(remotes={"local": {"Addrs": ["unix:///srv/incus/admin.socket"]}})
+    assert rt._is_local_daemon() and rt._sockets == ("/srv/incus/admin.socket",)

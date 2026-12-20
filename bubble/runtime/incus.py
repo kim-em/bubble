@@ -9,6 +9,7 @@ import platform
 import pwd
 import socket
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -173,20 +174,23 @@ _SUBUID = "/etc/subuid"
 _SUBGID = "/etc/subgid"
 
 
-def _root_subid_ranges(text: str) -> list[tuple[int, int]]:
-    """root's (start, count) ranges in an /etc/subuid or /etc/subgid text, read as Incus and
-    shadow do (unsigned 32-bit decimals; other lines ignored)."""
-    ranges = []
+def _root_subid_ranges(text: str, owner: str | None = None) -> list[tuple[int, int]]:
+    """root's (start, count) ranges in an /etc/subuid or /etc/subgid text, read as Incus does:
+    the lines for `root`, or, only when there are none, the lines for `0` (*owner* forces one
+    spelling). Unsigned 32-bit decimals; other lines are ignored."""
+    by_owner: dict[str, list[tuple[int, int]]] = {"root": [], "0": []}
     for line in text.splitlines():
         parts = line.partition("#")[0].strip().split(":")
-        if len(parts) != 3 or parts[0] not in ("root", "0"):
+        if len(parts) != 3 or parts[0] not in by_owner:
             continue
-        if not all(p.isascii() and p.isdigit() for p in parts[1:]):
+        if not all(p.isascii() and p.isdigit() and len(p) <= 10 for p in parts[1:]):
             continue
         start, count = int(parts[1]), int(parts[2])
         if start < 2**32 and 0 < count < 2**32:
-            ranges.append((start, count))
-    return ranges
+            by_owner[parts[0]].append((start, count))
+    if owner is not None:
+        return by_owner[owner]
+    return by_owner["root"] or by_owner["0"]
 
 
 def _subid_allows(text: str, wanted: int) -> bool:
@@ -201,7 +205,9 @@ def _subid_has_root_range(path: str) -> bool:
             text = f.read()
     except (OSError, UnicodeDecodeError):
         return False
-    return any(count >= 65536 for _, count in _root_subid_ranges(text))
+    # Only `root` lines: a `root:` line added to a file that spells root `0` would hide the
+    # `0` lines from Incus, base range included.
+    return any(count >= 65536 for _, count in _root_subid_ranges(text, owner="root"))
 
 
 def _subid_missing(uid: int, gid: int) -> list[tuple[str, int]]:
@@ -247,7 +253,8 @@ _INCUS_SOCKETS = (
 )
 
 
-def _privileged_gids() -> set[int]:
+def _privileged_gids(sockets: tuple[str, ...] = ()) -> set[int]:
+    """Group ids that must never be mapped; *sockets* are further Incus sockets in use."""
     gids = {0}
     for name in _PRIVILEGED_GROUPS:
         try:
@@ -257,7 +264,7 @@ def _privileged_gids() -> set[int]:
     extra = [os.environ.get("INCUS_SOCKET") or ""]
     if os.environ.get("INCUS_DIR"):
         extra.append(os.path.join(os.environ["INCUS_DIR"], "unix.socket"))
-    for path in (*_INCUS_SOCKETS, *extra):
+    for path in (*_INCUS_SOCKETS, *extra, *sockets):
         if not path:
             continue
         try:
@@ -265,6 +272,18 @@ def _privileged_gids() -> set[int]:
         except OSError:
             pass
     return gids
+
+
+def _is_incusd(pid: object) -> bool:
+    """Whether *pid* is an incusd process on this host: the daemon reports its pid, and a
+    socket forwarded from another machine or namespace names a process we cannot see here."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip() == "incusd"
+    except OSError:
+        return False
 
 
 class IncusRuntime(ContainerRuntime):
@@ -280,6 +299,7 @@ class IncusRuntime(ContainerRuntime):
     def __init__(self, remote: str = ""):
         self._remote = remote
         self._daemon_local: bool | None = None
+        self._sockets: tuple[str, ...] = ()
 
     def qualify(self, name: str) -> str:
         """Prefix *name* with our remote if one is configured.
@@ -456,6 +476,9 @@ class IncusRuntime(ContainerRuntime):
                 entry = remotes.get(default) or {}
                 addrs = entry.get("Addrs") or [entry.get("Addr") or ""]
                 local = bool(addrs) and all(str(a).startswith("unix:") for a in addrs)
+                self._sockets = tuple(
+                    str(a)[len("unix://") :] for a in addrs if str(a).startswith("unix:///")
+                )
                 if local:
                     env = (json.loads(self._run(["query", "/1.0"]) or "{}") or {}).get(
                         "environment"
@@ -463,6 +486,7 @@ class IncusRuntime(ContainerRuntime):
                     local = (
                         env.get("server_clustered") is False
                         and env.get("server_name") == socket.gethostname()
+                        and _is_incusd(env.get("server_pid"))
                     )
                 self._daemon_local = local
             except (IncusError, ValueError, AttributeError, TypeError):
@@ -470,7 +494,7 @@ class IncusRuntime(ContainerRuntime):
         return self._daemon_local
 
     @staticmethod
-    def _operator_ids() -> tuple[int, int] | None:
+    def _operator_ids(sockets: tuple[str, ...] = ()) -> tuple[int, int] | None:
         """The operator's uid and primary gid, or None when they must not be mapped.
 
         The gid is the account's primary group from the passwd database, not the process's
@@ -490,7 +514,7 @@ class IncusRuntime(ContainerRuntime):
             gid = pwd.getpwuid(uid).pw_gid
         except KeyError:
             return None
-        if gid in _privileged_gids():
+        if gid in _privileged_gids(sockets):
             _notice(
                 f"your primary group (gid {gid}) is a privileged group, so files you mount "
                 "into the container are not mapped onto its user."
@@ -500,7 +524,7 @@ class IncusRuntime(ContainerRuntime):
 
     def _mappable_ids(self) -> tuple[int, int] | None:
         """_operator_ids, when the subid files let the Incus daemon map them; else a hint."""
-        ids = self._operator_ids()
+        ids = self._operator_ids(self._sockets)
         if ids is None:
             return None
         missing = _subid_missing(*ids)
@@ -523,12 +547,21 @@ class IncusRuntime(ContainerRuntime):
         """The uid and gid of the image's `user` account, read from the stopped container's
         /etc/passwd; None when it has none. Not a constant: on an Ubuntu image the stock
         `ubuntu` account holds 1000 and `useradd user` lands on 1001."""
-        passwd = self._run(["file", "pull", f"{self._q(name)}/etc/passwd", "-"])
+        # Pulled into a private directory, not to `-`: the client treats an existing `-`
+        # in the working directory as the destination.
+        with tempfile.TemporaryDirectory(prefix="bubble-passwd-") as tmp:
+            dest = os.path.join(tmp, "passwd")
+            self._run(["file", "pull", f"{self._q(name)}/etc/passwd", dest])
+            with open(dest, "rb") as f:
+                passwd = f.read(1 << 20).decode("utf-8", errors="replace")
         for line in passwd.splitlines():
             parts = line.split(":")
             if len(parts) >= 4 and parts[0] == "user":
                 ids = parts[2], parts[3]
-                if all(i.isascii() and i.isdigit() and 0 < int(i) < 2**32 - 1 for i in ids):
+                if all(
+                    i.isascii() and i.isdigit() and len(i) <= 10 and 0 < int(i) < 2**32 - 1
+                    for i in ids
+                ):
                     return int(ids[0]), int(ids[1])
                 return None
         return None
