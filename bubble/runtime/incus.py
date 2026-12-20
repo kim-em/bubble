@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import pwd
 import subprocess
 import time
 from collections.abc import Callable
@@ -58,6 +58,131 @@ class IncusError(subprocess.CalledProcessError, RuntimeError):
         return base
 
 
+def _notice(message: str) -> None:
+    """Tell the operator something about the launch. On stdout, like bubble's progress lines
+    (a caller that streams only stdout still shows it), and on a line of its own, since the
+    caller has usually just printed "Launching container..."."""
+    print(f"\nbubble: {message}", flush=True)
+
+
+def _error_detail(e: Exception) -> str:
+    """The first line of what incus printed for *e*, or *e* itself."""
+    if isinstance(e, IncusError):
+        for line in (e.stderr or e.stdout or "").splitlines():
+            if line.strip():
+                return line.strip()
+    return str(e)
+
+
+class _IdmapConflict(ValueError):
+    """An instance's raw.idmap already uses the operator's ids in a way bubble will not override."""
+
+
+def _parse_id_range(text: str) -> tuple[int, int]:
+    low, _, high = text.partition("-")
+    start = int(low)
+    end = int(high) if high else start
+    if start < 0 or end < start:
+        raise ValueError(text)
+    return start, end
+
+
+def _parse_idmap(value: str) -> list[tuple[str, int, int, int]]:
+    """raw.idmap as (kind, host start, container start, size) entries, `both` split into a uid
+    and a gid entry (which is what Incus does with it)."""
+    entries = []
+    for line in value.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        try:
+            if len(parts) != 3 or parts[0] not in ("uid", "gid", "both"):
+                raise ValueError(line)
+            (h0, h1), (n0, n1) = _parse_id_range(parts[1]), _parse_id_range(parts[2])
+            if h1 - h0 != n1 - n0:
+                raise ValueError(line)
+        except ValueError:
+            raise _IdmapConflict(f"cannot read the raw.idmap line {line.strip()!r}") from None
+        for kind in ("uid", "gid") if parts[0] == "both" else (parts[0],):
+            entries.append((kind, h0, n0, h1 - h0 + 1))
+    return entries
+
+
+def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | None:
+    """The raw.idmap that maps each (kind, host id, container id) in *wanted* and keeps every
+    other entry of *existing* (the instance's effective map, often a profile's). None when
+    *existing* already maps all of *wanted*.
+
+    A single-id entry mapping one of our host ids somewhere else is replaced: incus-user's
+    restricted projects put `uid N N` and `gid N N` for the project's owner in the default
+    profile, and the container's `user` is not N. Any other overlap (a range covering our host
+    id, or an entry mapping some other host id onto `user`'s id) raises _IdmapConflict: that map
+    is somebody's deliberate choice, and bubble leaves it alone."""
+    kept = []
+    covered = set()
+    for kind, host, ns, size in _parse_idmap(existing):
+        replace = False
+        for want_kind, want_host, want_ns in wanted:
+            if kind != want_kind:
+                continue
+            has_host = host <= want_host < host + size
+            if has_host and ns + (want_host - host) == want_ns:
+                covered.add(want_kind)
+            elif has_host and size == 1:
+                replace = True
+            elif has_host or ns <= want_ns < ns + size:
+                raise _IdmapConflict(
+                    f"the container's raw.idmap already maps {kind} {want_host} or "
+                    f"{kind} {want_ns} differently"
+                )
+        if not replace:
+            kept.append((kind, host, ns, size))
+    if covered == {kind for kind, _, _ in wanted}:
+        return None
+
+    def fmt(start: int, size: int) -> str:
+        return str(start) if size == 1 else f"{start}-{start + size - 1}"
+
+    lines = [f"{kind} {fmt(host, size)} {fmt(ns, size)}" for kind, host, ns, size in kept]
+    lines += [f"{kind} {host} {ns}" for kind, host, ns in wanted if kind not in covered]
+    return "\n".join(lines)
+
+
+_SUBUID = "/etc/subuid"
+_SUBGID = "/etc/subgid"
+
+
+def _subid_allows(text: str, wanted: int) -> bool:
+    """Whether an /etc/subuid or /etc/subgid text delegates *wanted* to root (the Incus daemon)."""
+    for line in text.splitlines():
+        parts = line.strip().split(":")
+        if len(parts) != 3 or parts[0] not in ("root", "0"):
+            continue
+        try:
+            start, count = int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if start <= wanted < start + count:
+            return True
+    return False
+
+
+def _subid_missing(uid: int, gid: int) -> list[tuple[str, int]]:
+    """(file, id) for each of the operator's ids that /etc/subuid or /etc/subgid does not
+    delegate to root. A file that cannot be read is not counted: without the files Incus maps
+    from its own process's range, so the start is tried and decides."""
+    missing = []
+    for path, wanted in ((_SUBUID, uid), (_SUBGID, gid)):
+        try:
+            with open(path) as f:
+                text = f.read()
+        except OSError:
+            continue
+        if not _subid_allows(text, wanted):
+            missing.append((path, wanted))
+    return missing
+
+
 class IncusRuntime(ContainerRuntime):
     """Container runtime using Incus.
 
@@ -70,6 +195,7 @@ class IncusRuntime(ContainerRuntime):
 
     def __init__(self, remote: str = ""):
         self._remote = remote
+        self._daemon_local: bool | None = None
 
     def qualify(self, name: str) -> str:
         """Prefix *name* with our remote if one is configured.
@@ -155,37 +281,46 @@ class IncusRuntime(ContainerRuntime):
         except (subprocess.CalledProcessError, FileNotFoundError):
             return False
 
-    # Per container: whether the operator's ids are mapped onto its `user` (set by launch(), read
-    # back from the instance's effective config for containers this runtime did not launch).
-    # add_disk mounts a mapped container's disks plainly: a shifted mount presents host ids
-    # unchanged and would undo the map (measured on Incus 7.4 / kernel 7.1: under `uid 1005 1001`
-    # a plain mount of a 1005-owned 0600 file reads and writes as `user`; the same directory
-    # shifted is 1005 inside and denied). Not one flag for the whole runtime: several containers,
-    # and other runtime instances (a refresh after restart), must each see the mapping in force.
-    _mapped: dict[str, bool]
-    _daemon_local: bool | None = None
+    def launch(self, name: str, image: str, *, map_user: bool = False, **kwargs) -> ContainerInfo:
+        """Launch a container from *image*.
 
-    def _mapping_in_force(self, name: str) -> bool:
-        """Does the instance's effective raw.idmap (its own or a profile's) map the operator's uid
-        and gid onto its `user`? Checked against those ids, not just for a non-empty value: a
-        profile can supply the whole map with nothing set on the instance, and an unrelated map
-        maps nobody bubble cares about. Cached per name; a failed read of the map propagates and
-        caches nothing, since taking it as unmapped would shift a mapped container's mounts."""
-        cache = self.__dict__.setdefault("_mapped", {})
-        if name not in cache:
-            ids = self._container_user_ids(name)
-            wanted = self._wanted_idmap(*ids) if ids is not None else ""
-            effective = ""
-            if wanted:
-                effective = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
-            cache[name] = bool(wanted) and self._idmap_covers(effective, wanted)
-        return cache[name]
+        With *map_user* (bubble's own containers; image builds leave it off), the operator's uid
+        and primary gid are mapped onto the container's `user` with raw.idmap, so that files the
+        operator mounts in belong to `user`, as they do under Colima. This happens only on the
+        host's own daemon, never for root, and only when /etc/subuid and /etc/subgid delegate
+        those ids to root; otherwise, and whenever Incus will not apply the map, the container
+        is launched exactly as without it.
+
+        Disks stay plain mounts either way (see add_disk): the map is what makes the operator's
+        files `user`'s, and without it they show as nobody, as they always have. Container root
+        remains an unprivileged id on the host: the map adds the operator's ids, never root's."""
+        ids = self._mappable_ids() if map_user and self._is_local_daemon() else None
+        if ids is None:
+            self._run(["launch", self._q(image), self._q(name)])
+            return self._get_info(name)
+        self._run(["init", self._q(image), self._q(name)])
+        mapped = self._set_user_idmap(name, *ids)
+        try:
+            self._run(["start", self._q(name)])
+        except IncusError as e:
+            if not mapped:
+                raise
+            # A map the host will not apply fails here, at start (newuidmap checks the subid
+            # files then), and Incus reports only that the container failed to start. So any
+            # failed start with our map is retried once without it, which is a plain launch.
+            _notice(
+                f"{name} did not start with your ids mapped ({_error_detail(e)}); "
+                "starting it without the mapping, so files you mount in belong to nobody."
+            )
+            self._run(["config", "unset", self._q(name), "raw.idmap"])
+            self._run(["start", self._q(name)])
+        return self._get_info(name)
 
     def _is_local_daemon(self) -> bool:
-        """Whether the daemon our unqualified names reach is the host's own (a unix socket).
-        A configured remote is by definition not; an empty remote means the client's default
-        remote, which is only local when its address is a unix socket. Host uids, subuid files
-        and the operator's identity mean nothing on any other server. Cached."""
+        """Whether unqualified names reach the host's own daemon (a unix socket). A configured
+        remote (Colima on macOS) never does; an empty remote means the client's default remote,
+        which is local only when its address is a unix socket. Host uids and the subid files
+        mean nothing to any other server. Cached."""
         if self._remote:
             return False
         if self._daemon_local is None:
@@ -193,41 +328,62 @@ class IncusRuntime(ContainerRuntime):
                 default = self._run(["remote", "get-default"]).strip()
                 remotes = json.loads(self._run(["remote", "list", "--format", "json"]) or "{}")
                 entry = remotes.get(default) or {}
-                addrs = entry.get("Addrs") or [entry.get("Addr") or ""]  # Incus 7 lists `Addrs`
+                addrs = entry.get("Addrs") or [entry.get("Addr") or ""]
                 self._daemon_local = any(str(a).startswith("unix:") for a in addrs)
-            except (IncusError, ValueError):
+            except (IncusError, ValueError, AttributeError):
                 self._daemon_local = False
         return self._daemon_local
 
     @staticmethod
-    def _subid_allows(path: str, wanted: int) -> bool | None:
-        """Whether /etc/subuid (or subgid) lets the Incus daemon (root) use `wanted`. None when
-        the file cannot be read, which is not a refusal: some hosts do not use the files."""
-        try:
-            with open(path) as f:
-                lines = f.read().splitlines()
-        except OSError:
+    def _operator_ids() -> tuple[int, int] | None:
+        """The operator's uid and primary gid, or None when they must not be mapped.
+
+        The gid is the account's primary group from the passwd database, not the process's
+        current gid, which under `newgrp incus-admin` or `sg` is that group: it is not what owns
+        the operator's files, and a container has no business with it. Root is never mapped:
+        a container whose `user` is host uid or gid 0 owns, and can make setuid or setgid,
+        host-root files on every writable mount."""
+        uid = os.getuid()
+        if uid == 0 or os.geteuid() == 0:
+            _notice(
+                "running as root, so files you mount into the container are not mapped onto "
+                "its user (bubble never maps host root into a container)."
+            )
             return None
-        for line in lines:
-            parts = line.strip().split(":")
-            if len(parts) != 3 or parts[0] not in ("root", "0"):
-                continue
-            try:
-                start, count = int(parts[1]), int(parts[2])
-            except ValueError:
-                continue
-            if start <= wanted < start + count:
-                return True
-        return False
+        try:
+            gid = pwd.getpwuid(uid).pw_gid
+        except KeyError:
+            return None
+        if gid == 0:
+            _notice(
+                "your primary group is root's (gid 0), so files you mount into the container "
+                "are not mapped onto its user (bubble never maps host root into a container)."
+            )
+            return None
+        return uid, gid
+
+    def _mappable_ids(self) -> tuple[int, int] | None:
+        """_operator_ids, when the subid files let the Incus daemon map them; else a hint."""
+        ids = self._operator_ids()
+        if ids is None:
+            return None
+        missing = _subid_missing(*ids)
+        if missing:
+            adds = " && ".join(f"echo 'root:{i}:1' | sudo tee -a {path}" for path, i in missing)
+            _notice(
+                "files you mount into the container will belong to nobody inside it, because "
+                f"{' and '.join(path for path, _ in missing)} do not let Incus map your ids "
+                "onto the container's user. To allow it:\n"
+                f"  {adds} && sudo systemctl restart incus"
+            )
+            return None
+        return ids
 
     def _container_user_ids(self, name: str) -> tuple[int, int] | None:
-        """The uid/gid of the image's `user` account, read from the stopped container's
-        /etc/passwd. Not a constant: on an Ubuntu image the stock `ubuntu` account holds 1000 and
-        `useradd user` lands on 1001."""
-        try:
-            passwd = self._run(["file", "pull", f"{self._q(name)}/etc/passwd", "-"])
-        except IncusError:
-            return None
+        """The uid and gid of the image's `user` account, read from the stopped container's
+        /etc/passwd; None when it has none. Not a constant: on an Ubuntu image the stock
+        `ubuntu` account holds 1000 and `useradd user` lands on 1001."""
+        passwd = self._run(["file", "pull", f"{self._q(name)}/etc/passwd", "-"])
         for line in passwd.splitlines():
             parts = line.split(":")
             if len(parts) >= 4 and parts[0] == "user":
@@ -237,167 +393,31 @@ class IncusRuntime(ContainerRuntime):
                     return None
         return None
 
-    @staticmethod
-    def _wanted_idmap(container_uid: int, container_gid: int) -> str:
-        """The raw.idmap lines that put the operator on the container's `user`, or "" when the
-        operator's uid and gid both equal `user`'s (a shifted mount then shows their files as
-        `user`'s with no map at all). Once either differs, both are mapped, an identity line
-        included: in an unprivileged container an id that is not in the map belongs to nobody, so
-        under a plain mount a file owned by host uid 1001 is not container uid 1001's unless
-        `uid 1001 1001` is in the map."""
-        uid, gid = os.getuid(), os.getgid()
-        if (uid, gid) == (container_uid, container_gid):
-            return ""
-        return f"uid {uid} {container_uid}\ngid {gid} {container_gid}"
-
-    @staticmethod
-    def _idmap_covers(effective: str, lines: str) -> bool:
-        """Whether a raw.idmap maps every host id in `lines` onto the same container id."""
-        have = {}
-        for ln in (effective or "").splitlines():
-            parts = ln.split()
-            if len(parts) >= 3:
-                for k in ("uid", "gid") if parts[0] == "both" else (parts[0],):
-                    have.setdefault((k, parts[1]), parts[2])
-        want = [ln.split() for ln in lines.splitlines() if len(ln.split()) >= 3]
-        return bool(want) and all(have.get((k, h)) == c for k, h, c, *_ in want)
-
-    def _idmap_for(self, container_uid: int, container_gid: int) -> tuple[str, str]:
-        """(raw.idmap lines, hint). Empty value when no mapping is wanted or allowed.
-
-        Native Incus gives the container its own id range, so everything bubble hands it from
-        the operator's home (the checkout, credential files, the Lake mirrors, a review store)
-        arrives owned by somebody else: writes fail, git calls the mirrors "dubious". Colima maps
-        the operator onto the VM's user, which is what makes those mounts just work on macOS.
-        raw.idmap is the same mapping on the host, but Incus honours it only for ids listed for
-        root in /etc/subuid and /etc/subgid, so check first and tell the operator the lines to
-        add when they are missing. A mapped container's disks are mounted plainly, so the map
-        must cover both the uid and the gid (see _wanted_idmap), and both files must allow them."""
-        if not self._is_local_daemon():
-            return "", ""
-        lines = self._wanted_idmap(container_uid, container_gid)
-        if not lines:
-            return "", ""
-        wanted = [
-            ("uid", os.getuid(), container_uid, "/etc/subuid"),
-            ("gid", os.getgid(), container_gid, "/etc/subgid"),
-        ]
-        adds = " && ".join(
-            f"echo 'root:{host}:1' | sudo tee -a {path}" for _, host, _, path in wanted
-        )
-        hint = (
-            "bubble: the container's user cannot own files you mount in "
-            f"(host {' and '.join(f'{k} {host}' for k, host, _, _ in wanted)} not mapped). "
-            "Allow Incus to map it and restart the daemon:\n"
-            f"  {adds} && sudo systemctl restart incus"
-        )
-        if any(self._subid_allows(path, host) is False for _, host, _, path in wanted):
-            return "", hint
-        return lines, hint
-
-    @staticmethod
-    def _merge_idmap(existing: str, lines: str) -> str:
-        """Add our lines to an instance's effective raw.idmap (its own or a profile's) instead of
-        replacing it. Every line about other ids survives, and so does a line that already maps one
-        of our host ids onto the container id we want.
-
-        A line mapping one of our host ids onto a DIFFERENT container id is replaced, on this
-        instance only (the profile is not touched): the container's `user` must own what bubble
-        mounts in, and a map elsewhere leaves every mount unusable while the container counts as
-        mapped. incus-user's restricted projects carry exactly such a line in their default
-        profile, `uid <uid> <uid>`, for the user who owns the project. A `both` line for that host
-        id keeps the half we do not map."""
-        ours = {}
-        for ln in lines.splitlines():
-            parts = ln.split()
-            if len(parts) >= 3:
-                ours[(parts[0], parts[1])] = parts[2]
-        kept = []
-        for ln in (existing or "").splitlines():
-            parts = ln.split()
-            if not parts:
-                continue
-            if len(parts) >= 3 and parts[0] == "both":
-                clash = [k for k in ("uid", "gid") if ours.get((k, parts[1]), parts[2]) != parts[2]]
-                if clash:
-                    kept += [f"{k} {parts[1]} {parts[2]}" for k in ("uid", "gid") if k not in clash]
-                    continue
-            elif len(parts) >= 3 and ours.get((parts[0], parts[1]), parts[2]) != parts[2]:
-                continue  # our host id mapped elsewhere: replaced by our line below
-            kept.append(ln.strip())
-        covered = set()
-        for ln in kept:
-            parts = ln.split()
-            if len(parts) >= 2:
-                covered |= (
-                    {("uid", parts[1]), ("gid", parts[1])}
-                    if parts[0] == "both"
-                    else {(parts[0], parts[1])}
-                )
-        kept += [f"{k} {h} {c}" for (k, h), c in ours.items() if (k, h) not in covered]
-        return "\n".join(kept)
-
-    # What Incus says when it will not apply a raw.idmap: the id is outside root's subordinate
-    # ranges, or the map is malformed. Matched against the command's OUTPUT only (never its argv,
-    # which itself contains "raw.idmap"), so an instance whose NAME contains "idmap" cannot trip it.
-    _IDMAP_REFUSED_RE = re.compile(
-        r"invalid idmap|not allowed by sub[ug]id|idmap.*(not allowed|not permitted|out of range)",
-        re.IGNORECASE,
-    )
-    # What Incus says when a disk cannot be shifted on this pool/kernel. Same rule: output only.
-    _SHIFT_UNSUPPORTED_RE = re.compile(
-        r"(idmapped mounts?|shift(ing)?)[^\n]*(not supported|unsupported|not available)"
-        r"|(not supported|unsupported)[^\n]*(shift|idmapped mounts?)",
-        re.IGNORECASE,
-    )
-
-    def launch(self, name: str, image: str, **kwargs) -> ContainerInfo:
-        """Create the container stopped, map the operator onto its `user` when the host allows,
-        then start it. A refused mapping is reported on stdout and the container starts unmapped.
-        Nothing here deletes an instance: a failure after `init` leaves the stopped container for
-        the caller's cleanup, and a failed mapping is reported, never retried destructively."""
-        mapped = self.__dict__.setdefault("_mapped", {})
-        mapped.pop(name, None)
-        if not self._is_local_daemon():
-            # A configured remote (Colima on macOS) or a non-local default remote maps the
-            # operator onto its own user already, or is not ours to reason about: launch in one
-            # step, exactly as before this mapping existed.
-            self._run(["launch", self._q(image), self._q(name)])
-            mapped[name] = False
-            return self._get_info(name)
-        self._run(["init", self._q(image), self._q(name)])
-        ids = self._container_user_ids(name)
-        if ids is not None:
-            idmap, hint = self._idmap_for(*ids)
-            if idmap:
-                # A failed read propagates: taken as "" it would have the write below replace a
-                # profile's map with only our lines. An unset key reads as "" without an error.
-                existing = self._run(["config", "get", "-e", self._q(name), "raw.idmap"])
-                if self._idmap_covers(existing, idmap):
-                    mapped[name] = True  # a profile or the operator already maps these ids
-                else:
-                    merged = self._merge_idmap(existing, idmap)
-                    try:
-                        self._run(["config", "set", self._q(name), f"raw.idmap={merged}"])
-                        mapped[name] = True
-                    except IncusError as e:
-                        detail = f"{e.output or ''}\n{e.stderr or ''}"
-                        if not self._IDMAP_REFUSED_RE.search(detail):
-                            raise
-                        # Incus refused the mapping: the daemon has not been restarted since the
-                        # subid files changed, or its allowed ranges differ from them.
-                        hint = hint or (
-                            "bubble: Incus refused to map your uid into the container (raw.idmap); "
-                            "if you just added it to /etc/subuid and /etc/subgid, restart the "
-                            "daemon: sudo systemctl restart incus"
-                        )
-            if hint and not mapped.get(name):
-                # stdout, like every other bubble progress line: a caller that captures stderr
-                # separately (the TauCeti worker streams only stdout) would otherwise never show it.
-                print(hint, flush=True)
-        mapped.setdefault(name, False)
-        self._run(["start", self._q(name)])
-        return self._get_info(name)
+    def _set_user_idmap(self, name: str, uid: int, gid: int) -> bool:
+        """Map host *uid*/*gid* onto the stopped container's `user`, keeping the rest of its
+        effective raw.idmap. True when this set raw.idmap on the instance; False when it left
+        the instance as created (already mapped by a profile, or not mappable, with a notice)."""
+        try:
+            ids = self._container_user_ids(name)
+        except IncusError as e:
+            _notice(
+                f"could not read /etc/passwd from {name} ({_error_detail(e)}), so files you "
+                "mount into it are not mapped onto its user."
+            )
+            return False
+        if ids is None or 0 in ids:
+            return False
+        wanted = [("uid", uid, ids[0]), ("gid", gid, ids[1])]
+        try:
+            existing = self._run(["config", "get", "--expanded", self._q(name), "raw.idmap"])
+            merged = _merge_idmap(existing, wanted)
+            if merged is None:
+                return False
+            self._run(["config", "set", self._q(name), f"raw.idmap={merged}"])
+        except (IncusError, _IdmapConflict) as e:
+            _notice(f"files you mount into {name} are not mapped onto its user: {_error_detail(e)}")
+            return False
+        return True
 
     @staticmethod
     def _parse_container(c: dict) -> ContainerInfo:
@@ -559,38 +579,12 @@ class IncusRuntime(ContainerRuntime):
         self._run(args)
 
     def add_disk(self, name: str, device_name: str, source: str, path: str, readonly: bool = False):
+        # Always a plain mount, never `shift=true`. A shifted mount presents host ids unchanged,
+        # so container root is host root on it, and it undoes a raw.idmap (see launch).
         props = {"source": source, "path": path}
         if readonly:
             props["readonly"] = "true"
-        if not self._is_local_daemon():
-            # A VM remote (Colima) maps the operator onto its user itself: the plain mount that
-            # always worked there. No shifting: it would present the host's ids and undo that map.
-            self.add_device(name, device_name, "disk", **props)
-            return
-        if self._mapping_in_force(name):
-            # The operator is mapped onto the container user (see launch), so a plain mount already
-            # shows their files as the container user's. A shifted mount would present host ids
-            # unchanged and undo that.
-            self.add_device(name, device_name, "disk", **props)
-            return
-        # No mapping (the operator IS the container user, or the host cannot map): `shift=true`
-        # asks Incus to idmap the mount so host ids are at least visible as themselves rather than
-        # as nobody. One fallback to the plain mount, only when Incus says shifting is unsupported
-        # here; anything else (a missing source, a permission fault) is the caller's error.
-        try:
-            self.add_device(name, device_name, "disk", **props, shift="true")
-        except IncusError as e:
-            detail = f"{e.output or ''}\n{e.stderr or ''}"
-            if not self._SHIFT_UNSUPPORTED_RE.search(detail):
-                raise
-            print(
-                f"bubble: warning: Incus cannot shift the mount {device_name} "
-                f"({source} -> {path}) on this host; mounting it plainly. Files owned by you "
-                "will belong to nobody inside the "
-                "container, so a credential or a writable store on this mount may be unusable.",
-                flush=True,
-            )
-            self.add_device(name, device_name, "disk", **props)
+        self.add_device(name, device_name, "disk", **props)
 
     def publish(self, name: str, alias: str, *, properties: dict[str, str] | None = None):
         # Stop first if running

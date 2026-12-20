@@ -166,7 +166,7 @@ def provision_container(
     from .output import detail
 
     detail("Launching container...", nl=False)
-    runtime.launch(name, image_name)
+    runtime.launch(name, image_name, map_user=True)
     click.echo(" done.")
 
     detail("Waiting for network...", nl=False)

@@ -196,6 +196,17 @@ build attempt.
 Given a target, bare repo path, and image name:
 
 1. Launch an Incus container from the image
+   - On the host's own Incus daemon (not a remote such as Colima's), when
+     `/etc/subuid` and `/etc/subgid` delegate the operator's uid and primary gid
+     to root, the container is created stopped, `raw.idmap` maps those ids onto
+     the container's `user` (ids read from its `/etc/passwd`), and it is started:
+     files the operator mounts in belong to `user`. Host root (uid or gid 0) is
+     never mapped. An existing map (a profile's) is extended, not replaced.
+   - Otherwise, or when Incus rejects the map (at `config set` or at start), the
+     container is launched unmapped, as before, and bubble says why; the operator's
+     files then belong to nobody inside. Without the subid lines, bubble prints them.
+   - Disk devices are always plain mounts, never `shift=true`: a shifted mount
+     makes container root host root on it, and would undo the map.
 2. Wait for it to be ready (exec-able + network)
 3. Mount the bare repo read-only at `/shared/git/<repo>.git` (Incus disk device)
 4. Start sshd
