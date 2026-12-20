@@ -81,5 +81,14 @@ jobs:
       - name: Build base image
         run: bubble images build base
 
+      - name: Diagnose
+        run: |
+          set -x
+          id; ls -la "$HOME/.config/incus" || true
+          incus version; echo "rc=$?"
+          incus image list || true
+          incus image show base; echo "rc=$?"
+          python -c "from bubble.runtime.incus import IncusRuntime as R; r=R(); print(r.is_available(), r.image_exists('base'))" || true
+
       - name: Run integration tests
-        run: pytest -v -m integration
+        run: pytest -v -rs -m integration
