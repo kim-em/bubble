@@ -118,8 +118,9 @@ def main(base: str, mode: str, slots: int, n: int) -> dict:
         extra.close()
         assert b" 200 " in data, data[:80]
         result["peak"] = Handler.peak
-    # Every permit comes back. A client can finish reading just before its server thread completes
-    # cleanup, so each acquisition is timed rather than asserted immediately; what is taken is returned.
+    # Every permit comes back. A client can finish reading just before its server thread
+    # completes cleanup, so each acquisition is timed rather than asserted immediately;
+    # what is taken is returned.
     taken = 0
     try:
         for _ in range(slots):

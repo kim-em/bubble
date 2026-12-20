@@ -536,7 +536,8 @@ def _run_scenario(base: str, mode: str, slots: int, n: int) -> dict:
             else (exc.stderr or "")
         )
         pytest.fail(
-            f"{tag} hung past {SCENARIO_DEADLINE}s (accept loop wedged?)\nstdout: {out}\nstderr: {err}"
+            f"{tag} hung past {SCENARIO_DEADLINE}s (accept loop wedged?)\n"
+            f"stdout: {out}\nstderr: {err}"
         )
     assert proc.returncode == 0, (
         f"{tag} failed (rc={proc.returncode})\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
@@ -600,7 +601,7 @@ class _RecordingServer(artifact_cache._BoundedServerMixin):
             raise self._shutdown
 
     def permit_free(self) -> bool:
-        """One non-blocking acquisition succeeds and a second fails: exactly one permit, returned."""
+        """One non-blocking acquire succeeds and a second fails: exactly one permit, returned."""
         if not self._request_slots.acquire(blocking=False):
             return False
         second = self._request_slots.acquire(blocking=False)
