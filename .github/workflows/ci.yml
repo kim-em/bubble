@@ -82,4 +82,4 @@ jobs:
         run: bubble images build base
 
       - name: Run integration tests
-        run: pytest -v -m integration
+        run: pytest -v -rs -m integration
