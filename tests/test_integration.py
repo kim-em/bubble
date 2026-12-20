@@ -30,6 +30,8 @@ def runtime():
     """IncusRuntime instance (shared across all integration tests)."""
     rt = IncusRuntime()
     if not rt.is_available():
+        if os.environ.get("CI"):
+            pytest.fail("Incus not available")
         pytest.skip("Incus not available")
     return rt
 
