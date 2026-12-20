@@ -6,13 +6,13 @@ set -euo pipefail
 ARCH=$(dpkg --print-architecture)
 case "$ARCH" in
     amd64)
-        KIRO_ARCHIVE="kirocli-x86_64-linux.tar.xz"
+        KIRO_ARCHIVE="kirocli-x86_64-linux.tar.gz"
         KIRO_SHA256="$KIRO_CLI_SHA256_X64"
         ;;
     arm64)
         # Kiro's GNU arm64 build requires glibc 2.39. The official musl artifact
         # is portable across Bubble's supported Debian/Ubuntu base images.
-        KIRO_ARCHIVE="kirocli-aarch64-linux-musl.tar.xz"
+        KIRO_ARCHIVE="kirocli-aarch64-linux-musl.tar.gz"
         KIRO_SHA256="$KIRO_CLI_SHA256_ARM64"
         ;;
     *)
@@ -22,12 +22,16 @@ case "$ARCH" in
 esac
 
 KIRO_URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/${KIRO_ARCHIVE}"
-curl -fsSL "$KIRO_URL" -o /tmp/kiro-cli.tar.xz
-echo "${KIRO_SHA256}  /tmp/kiro-cli.tar.xz" | sha256sum -c -
-tar -xJf /tmp/kiro-cli.tar.xz -C /tmp
+curl -fsSL "$KIRO_URL" -o /tmp/kiro-cli.tar.gz
+echo "${KIRO_SHA256}  /tmp/kiro-cli.tar.gz" | sha256sum -c -
+tar -xzf /tmp/kiro-cli.tar.gz -C /tmp
 install -m 0755 /tmp/kirocli/bin/kiro-cli /usr/local/bin/kiro-cli
-install -m 0755 /tmp/kirocli/bin/kiro-cli-chat /usr/local/bin/kiro-cli-chat
-install -m 0755 /tmp/kirocli/bin/kiro-cli-term /usr/local/bin/kiro-cli-term
-rm -rf /tmp/kirocli /tmp/kiro-cli.tar.xz
+# Kiro 2.x ships separate chat and terminal helpers; 3.x folds them into kiro-cli.
+for helper in kiro-cli-chat kiro-cli-term; do
+    if [ -f "/tmp/kirocli/bin/$helper" ]; then
+        install -m 0755 "/tmp/kirocli/bin/$helper" "/usr/local/bin/$helper"
+    fi
+done
+rm -rf /tmp/kirocli /tmp/kiro-cli.tar.gz
 
 echo "Kiro CLI installed: $(kiro-cli --version 2>/dev/null || echo 'unknown version')"
