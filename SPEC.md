@@ -196,6 +196,26 @@ build attempt.
 Given a target, bare repo path, and image name:
 
 1. Launch an Incus container from the image
+   - On the host's own Incus daemon (a unix-socket remote whose daemon is not
+     clustered and reports this host's name; never a remote such as Colima's), when
+     `/etc/subuid` and `/etc/subgid` delegate the operator's uid and primary gid
+     to root, the container is created stopped, `raw.idmap` maps those ids onto
+     the container's `user` (ids read from its `/etc/passwd`), and it is started:
+     files the operator mounts in belong to `user`. There is no bubble setting: the subid
+     lines are the opt-in, and apply to every bubble created on that host. `user` then acts
+     as the operator on every mount, read-write ones included (editor data directories are
+     read-write unless `security.editor_data_write` is off). Host root (uid or gid 0) and
+     privileged groups (incus-admin, sudo, docker, the Incus socket's group, ...)
+     are never mapped. An existing map (a profile's) is extended, not replaced;
+     only incus-user's identity lines for the operator's ids are overridden.
+   - Otherwise, when the container is privileged (`security.privileged` from a
+     profile), or when Incus rejects the map (at `config set` or at start), the
+     container is launched without bubble's map, as before, and bubble says why; the
+     operator's files then have whatever ownership the profile gives (nobody, without
+     a profile map). Without the subid lines, bubble says so, and names the lines to
+     add for a file that already gives `root` a base range.
+   - Disk devices are always plain mounts, never `shift=true`: a shifted mount
+     makes container root host root on it, and would undo the map.
 2. Wait for it to be ready (exec-able + network)
 3. Mount the bare repo read-only at `/shared/git/<repo>.git` (Incus disk device)
 4. Start sshd

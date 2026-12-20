@@ -82,4 +82,35 @@ jobs:
         run: bubble images build base
 
       - name: Run integration tests
-        run: pytest -v -rs -m integration
+        run: pytest -v -rs -m integration --ignore=tests/test_integration_idmap.py
+
+      # raw.idmap, first on the default host, where /etc/subuid and /etc/subgid do not
+      # delegate the runner's ids to root: launches must be exactly master's.
+      - name: Run idmap integration tests (ids not delegated)
+        run: |
+          cat /etc/subuid /etc/subgid; id
+          if grep -qE "^(root|0):$(id -u):" /etc/subuid; then exit 1; fi
+          if grep -qE "^(root|0):$(id -g):" /etc/subgid; then exit 1; fi
+          pytest -v -rsP -m integration tests/test_integration_idmap.py
+
+      - name: Delegate the runner's uid and gid to root
+        run: |
+          echo "root:$(id -u):1" | sudo tee -a /etc/subuid
+          echo "root:$(id -g):1" | sudo tee -a /etc/subgid
+
+      - name: Run idmap integration tests (ids delegated, Incus not restarted)
+        env:
+          BUBBLE_IT_IDMAP: allowed
+        run: pytest -v -rsP -m integration tests/test_integration_idmap.py
+
+      - name: Restart Incus
+        run: |
+          sudo systemctl restart incus
+          # CI-only, as in "Initialize Incus": the runner talks to the socket directly.
+          sudo chmod 666 /var/lib/incus/unix.socket
+          incus list --format csv > /dev/null
+
+      - name: Run idmap integration tests (ids delegated, Incus restarted)
+        env:
+          BUBBLE_IT_IDMAP: allowed
+        run: pytest -v -rsP -m integration tests/test_integration_idmap.py
