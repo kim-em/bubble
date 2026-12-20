@@ -274,4 +274,8 @@ if [ -d /home/user/.vscode-server ]; then
     chown -R user:user /home/user/.vscode-server
 fi
 
+# Drop the package lists the dependency step above fetched.
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+
 echo "VS Code setup complete."

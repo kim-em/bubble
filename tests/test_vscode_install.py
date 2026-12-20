@@ -285,7 +285,7 @@ class TestExtensionInstallNeedsUnzipFromTheScript:
         assert manifest[0]["relativeLocation"] == "leanprover.lean4-0.0.9"
 
     def test_helper_fails_without_unzip(self, tmp_path):
-        """The bug this PR fixes, reproduced: the same helper with no unzip on PATH cannot install."""
+        """The bug this PR fixes: the same helper with no unzip on PATH cannot install."""
         bin_dir = make_bin(tmp_path)
         proc, calls, ext_root = run_helper(SCRIPT, tmp_path, bin_dir)
         assert proc.returncode != 0
