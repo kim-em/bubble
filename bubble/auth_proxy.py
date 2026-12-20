@@ -143,6 +143,26 @@ _ALLOWED_QUERIES = {
 # REST API path pattern: /repos/{owner}/{repo}/...
 _API_PATH_RE = re.compile(r"^/repos/" + _VALID_OWNER_REPO + r"/" + _VALID_OWNER_REPO + r"(/.*)?$")
 
+# GitHub's own pagination links name the repository by its numeric database id, not by
+# owner/name: the Link header of `/repos/{owner}/{repo}/pulls/N/comments?per_page=100`
+# points page 2 at `/repositories/{id}/pulls/N/comments?per_page=100&page=2` (likewise for
+# issue comments). A client that follows Link headers (`gh api --paginate`, Octokit's
+# paginate) therefore reaches the proxy with a path the owner/name allowlist cannot match,
+# and every list longer than one page fails from page 2 on. The proxy resolves the scoped
+# repository's id once and rewrites such a path to the `/repos/{owner}/{repo}/...` form
+# before the ordinary validation, so the allowlist stays exactly as strict.
+_REPOSITORY_ID_PATH_RE = re.compile(r"^/repositories/(\d+)(/.*)?$")
+
+
+def rewrite_repository_id_path(path: str, repo_id: str | None, owner: str, repo: str) -> str | None:
+    """`/repositories/{id}/rest` -> `/repos/{owner}/{repo}/rest` when `id` is the scoped
+    repository's database id; None for any other path or id (caller refuses it)."""
+    m = _REPOSITORY_ID_PATH_RE.match(path)
+    if not m or not repo_id or m.group(1) != str(repo_id):
+        return None
+    return f"/repos/{owner}/{repo}{m.group(2) or ''}"
+
+
 # GitHub hosts
 GITHUB_HOST = "github.com"
 GITHUB_URL = f"https://{GITHUB_HOST}"
@@ -808,6 +828,7 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
     # Thread-safe caches for pre-flight queries (shared across handler instances)
     _repo_node_id_cache: dict[tuple[str, str], str] = {}
     _repo_node_id_lock = threading.Lock()
+    _repo_database_id_cache: dict[tuple[str, str], str] = {}
 
     # Pre-flight node-id resolution cache. Stores both positive and negative
     # results with TTLs to avoid re-querying GitHub for repeated probes.
@@ -940,6 +961,47 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
         # Route: REST API (/repos/{owner}/{repo}/...)
         if path.startswith("/repos/"):
             self._handle_api_request(method, path, query, body, container, owner, repo, rest_api)
+            return
+
+        # Route: REST API by repository id (/repositories/{id}/...): what GitHub's Link
+        # headers hand a paginating client. Only the scoped repository's id is accepted;
+        # the path is rewritten to the owner/name form and validated like any other.
+        if _REPOSITORY_ID_PATH_RE.match(path):
+            if not rest_api:
+                # Refuse before the id lookup, which spends the host token on GitHub.
+                self._send_error(403, "REST API access not enabled")
+                logger.info(
+                    "BLOCKED %s %s container=%s reason=rest_disabled", method, path, container
+                )
+                return
+            repo_id, lookup_error = self._get_repo_database_id(owner, repo, container)
+            if lookup_error:
+                # No verdict on the requested id: answer with the retryable status (429/502),
+                # never the 403 a foreign id gets.
+                status, message = lookup_error
+                self._send_error(status, message)
+                logger.info(
+                    "BLOCKED %s %s container=%s reason=repository_id_lookup status=%d",
+                    method,
+                    path,
+                    container,
+                    status,
+                )
+                return
+            rewritten = rewrite_repository_id_path(path, repo_id, owner, repo)
+            if rewritten is None:
+                self._send_error(403, "Path not recognized")
+                logger.info(
+                    "BLOCKED %s %s container=%s reason=foreign_repository_id",
+                    method,
+                    path,
+                    container,
+                )
+                return
+            logger.info("REWRITE %s -> %s container=%s", path, rewritten, container)
+            self._handle_api_request(
+                method, rewritten, query, body, container, owner, repo, rest_api
+            )
             return
 
         self._send_error(403, "Path not recognized")
@@ -1183,6 +1245,47 @@ class AuthProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             logger.info("PREFLIGHT repo_node_id failed for %s/%s", owner, repo)
             return None
+
+    def _get_repo_database_id(
+        self, owner: str, repo: str, container: str
+    ) -> tuple[str | None, tuple[int, str] | None]:
+        """The scoped repository's numeric REST id (the `/repositories/{id}/` form in GitHub's
+        Link headers), as `(id, None)`. Cached for the daemon's lifetime; the one uncached lookup
+        is charged to the originating container's rate window, like the node-id preflight.
+
+        When no id was obtained, `(None, (status, message))` with a retryable status: 429 when
+        the lookup would exceed the container's rate window, 502 when the GitHub query failed or
+        returned no id. Neither outcome is cached."""
+        key = (owner.lower(), repo.lower())
+        if scope := getattr(self, "_credential_scope", ""):
+            key = (scope, *key)
+        with self._repo_node_id_lock:
+            cached = self._repo_database_id_cache.get(key)
+            if cached is not None:
+                return cached, None
+        if not self.rate_limiter.check(container):
+            logger.info(
+                "PREFLIGHT rate-limited container=%s repo_database_id_lookup=%s/%s",
+                container,
+                owner,
+                repo,
+            )
+            return None, (429, "Rate limited")
+        from .graphql_validator import REPO_DATABASE_ID_QUERY
+
+        try:
+            data = self._github_graphql_query(
+                REPO_DATABASE_ID_QUERY, {"owner": owner, "name": repo}
+            )
+            database_id = (data.get("data", {}).get("repository") or {}).get("databaseId")
+        except Exception:
+            database_id = None
+        if database_id is None:
+            logger.info("PREFLIGHT repo_database_id failed for %s/%s", owner, repo)
+            return None, (502, "Upstream error: repository id lookup failed")
+        with self._repo_node_id_lock:
+            self._repo_database_id_cache[key] = str(database_id)
+        return str(database_id), None
 
     def _preflight_key(self, node_id: str):
         scope = getattr(self, "_credential_scope", "")
@@ -1582,10 +1685,24 @@ class BridgeBoundHTTPServer(ThreadedHTTPServer):
     LAN side, docker0, etc. cannot reach this listener. We also verify
     the option round-trips via ``getsockopt`` and fail closed if it
     didn't take effect (older kernels, namespaces, etc.).
+
+    The kernel holds the binding by interface *index*, not by name. When
+    incus rebuilds its bridge (a restart of ``incusd``, which an unattended
+    security upgrade of a library it links can trigger), ``incusbr0`` comes
+    back under a new index and this socket stays attached to the old one: it
+    keeps listening, its pid stays alive, and no container can reach it. So
+    the server checks, every ``DEVICE_CHECK_INTERVAL`` seconds, that the
+    interface is still the one it bound, and exits when it is not; the
+    service manager (``Restart=always``) starts a listener on the bridge as
+    it is now.
     """
+
+    DEVICE_CHECK_INTERVAL = 5.0
 
     def __init__(self, server_address, RequestHandlerClass, *, bind_device: str):
         self._bind_device = bind_device
+        self._bound_ifindex: int | None = None
+        self._next_device_check = 0.0
         super().__init__(server_address, RequestHandlerClass)
 
     def server_bind(self):
@@ -1603,8 +1720,38 @@ class BridgeBoundHTTPServer(ThreadedHTTPServer):
                 f"SO_BINDTODEVICE did not bind to {self._bind_device!r}; "
                 f"getsockopt returned {bound!r}. Refusing to start."
             )
+        self._bound_ifindex = socket.if_nametoindex(self._bind_device)
         # Now do the actual bind.
         super().server_bind()
+
+    def device_changed(self) -> str | None:
+        """Why the bound interface no longer carries this listener, or None."""
+        try:
+            index = socket.if_nametoindex(self._bind_device)
+        except OSError:
+            return f"{self._bind_device} no longer exists"
+        if self._bound_ifindex is not None and index != self._bound_ifindex:
+            return (
+                f"{self._bind_device} was recreated (interface index "
+                f"{self._bound_ifindex} -> {index})"
+            )
+        return None
+
+    def service_actions(self):
+        """Called by ``serve_forever`` on every pass; checks the interface at most every
+        ``DEVICE_CHECK_INTERVAL`` seconds and exits the daemon when it has changed."""
+        super().service_actions()
+        now = time.monotonic()
+        if now < self._next_device_check:
+            return
+        self._next_device_check = now + self.DEVICE_CHECK_INTERVAL
+        reason = self.device_changed()
+        if reason:
+            logger.warning(
+                "%s; exiting so the service manager restarts the listener on the current interface",
+                reason,
+            )
+            raise SystemExit(f"bubble: {reason}; exiting to rebind")
 
 
 # ---------------------------------------------------------------------------
@@ -1700,9 +1847,9 @@ def _resolve_tcp_bind() -> tuple[str, str | None]:
 
     # Linux: bind to the incus bridge gateway IP and restrict the
     # listener to incusbr0 so it's unreachable from any other interface.
-    from .incus_bridge import BRIDGE_INTERFACE, bridge_gateway_ipv4
+    from .incus_bridge import bridge_listener
 
-    return bridge_gateway_ipv4(), BRIDGE_INTERFACE
+    return bridge_listener()
 
 
 def _write_endpoint_file(tcp_host: str, tcp_port: int):
