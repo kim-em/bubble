@@ -1,9 +1,19 @@
 # Changelog
 
-## 0.7.31 — 2026-08-06
+## 0.7.31 — 2026-12-20
 - Add Kiro CLI as a checksum-pinned, auto-detected coding-agent tool
   - Kiro 2.16.1 ships for x86_64 and arm64, with the portable musl arm64 build
   - Runtime egress follows Kiro's published CLI firewall allowlist
+  - Pin Kiro's `.tar.gz` archives: Kiro 3.x no longer publishes `.tar.xz`, which broke `bubble tools update` (#349)
+- Support multiple GitHub accounts through the scoped auth proxy (#346)
+- Use Mathlib's official cache endpoint for downloads (#347)
+- Auth proxy accepts `/repositories/{id}/...` paths for the scoped repository, the form GitHub's pagination `Link` headers use (#343)
+- Auth proxy exits, and is restarted by its service manager, when Incus recreates the bridge it listens on (#344)
+- Auth proxy and artifact cache listen on the bridge of the user's own Incus project instead of always `incusbr0` (#345)
+- Fix the Linux artifact cache accept loop wedging after 256 connections (#342)
+- Skip `incus admin init` when the default profile already has a root disk, so restricted Incus projects work (#348)
+- Install `unzip` before the VS Code extension installer needs it (#340)
+- Integration tests launch the build-keyed base image again (#351)
 
 ## 0.7.25 — 2026-07-04
 - Add `vibe` (Mistral Vibe) as an installable coding-agent tool
