@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.32 - 2026-12-21
+- On a native Linux Incus host whose `/etc/subuid` and `/etc/subgid` delegate your uid and primary gid to root, map them onto the container's `user` with `raw.idmap`, so files you mount into a bubble belong to `user` instead of `nobody` (#341)
+  - There is no separate setting: once the subid lines exist, every bubble created on that host maps you, and `user` acts as you on every mount, including the editor data directories, which are read-write by default (`bubble security set editor-data-write off`)
+  - Host root, privileged groups, remote or clustered daemons and privileged containers are never mapped; if Incus refuses the map, the bubble starts without it and bubble says why
+  - Disk devices stay plain mounts (never `shift=true`), and the overlay upper directory is given to `user` before mounting, so `user` can write through overlay caches
+- Refresh pinned tool versions: Node.js 22.24.0, Claude Code 2.1.353, Codex 0.179.0, Kiro CLI 3.13.0 (#354, #355)
+
 ## 0.7.31 — 2026-12-20
 - Add Kiro CLI as a checksum-pinned, auto-detected coding-agent tool
   - Kiro 2.16.1 ships for x86_64 and arm64, with the portable musl arm64 build
