@@ -24,15 +24,20 @@ PASSWD = (
 )
 LOCAL = {"local": {"Addrs": ["unix://"], "Protocol": "incus"}}
 
-# Real Incus messages (lxc/incus internal/server/project/permissions.go and the generic LXC
-# start failure that a newuidmap refusal produces).
+# A restricted project's refusal (lxc/incus internal/server/project/permissions.go).
 FORBIDDEN = (
     'Error: Use of low-level "raw.idmap" element 0 on instance "c" of project '
     '"user-1005" is forbidden'
 )
+# What CI's real Incus 7 printed (run 50607251999) for a map the subid files do not allow, and
+# for a config change straight after.
+BUSY = (
+    'Error: Failed to create instance update operation: Instance is busy running a "stop" operation'
+)
 START_FAILED = (
-    "Error: Failed to run: /opt/incus/bin/incusd forkstart c /var/lib/incus/containers "
-    "/run/incus/c/lxc.conf: exit status 1\nTry `incus info --show-log c` for more info"
+    "Error: Failed to run: /opt/incus/bin/incusd forklxc c /var/lib/incus/containers "
+    "/run/incus/c/lxc.conf /var/log/incus/c: exit status 1\n"
+    "Try `incus info --show-log c` for more info"
 )
 
 
@@ -51,8 +56,19 @@ class FakeRuntime(I.IncusRuntime):
         set_error=None,
         start_errors=0,
         pull_error=None,
+        server=None,
+        set_applies=False,
+        busy_unsets=0,
+        running_after_failed_start=False,
     ):
         super().__init__(remote=remote)
+        self.server = (
+            {"server_clustered": False, "server_name": "thishost"} if server is None else server
+        )
+        self.set_applies = set_applies  # a failed `config set` that took effect anyway
+        self.busy_unsets = busy_unsets
+        self.running_after_failed_start = running_after_failed_start
+        self.instance_idmap = ""
         self.calls = []
         self.remotes = LOCAL if remotes is None else remotes
         self.passwd = passwd
@@ -71,10 +87,28 @@ class FakeRuntime(I.IncusRuntime):
             if self.pull_error:
                 raise _err(args, self.pull_error)
             return self.passwd
+        if args[:2] == ["query", "/1.0"]:
+            return json.dumps({"environment": self.server})
         if args[:3] == ["config", "get", "--expanded"]:
             return self.effective
-        if args[:2] == ["config", "set"] and self.set_error:
-            raise _err(args, self.set_error)
+        if args[:2] == ["config", "get"]:
+            return self.instance_idmap
+        if args[:2] == ["config", "set"]:
+            if self.set_error:
+                if self.set_applies:
+                    self.instance_idmap = args[3].split("=", 1)[1]
+                raise _err(args, self.set_error)
+            self.instance_idmap = args[3].split("=", 1)[1]
+            return ""
+        if args[:2] == ["config", "unset"]:
+            if self.busy_unsets:
+                self.busy_unsets -= 1
+                raise _err(args, BUSY)
+            self.instance_idmap = ""
+            return ""
+        if args[:1] == ["list"]:
+            status = "Running" if self.running_after_failed_start else "Stopped"
+            return json.dumps([{"name": args[1], "status": status}])
         if args[:1] == ["start"] and self.start_errors:
             self.start_errors -= 1
             raise _err(args, START_FAILED)
@@ -85,8 +119,9 @@ class FakeRuntime(I.IncusRuntime):
 
     def verbs(self):
         return [
-            c[0] if c[0] not in ("config", "file", "remote") else " ".join(c[:2])
+            c[0] if c[0] not in ("config", "file", "remote", "query") else " ".join(c[:2])
             for c in self.calls
+            if c[0] != "list"
         ]
 
     def idmap_set(self):
@@ -107,6 +142,8 @@ def operator(monkeypatch, tmp_path):
         sg.write_text(f"root:1000000:1000000000\nroot:{gid}:1\n" if subgid is None else subgid)
         monkeypatch.setattr(I, "_SUBUID", str(su))
         monkeypatch.setattr(I, "_SUBGID", str(sg))
+        monkeypatch.setattr(I.socket, "gethostname", lambda: "thishost")
+        monkeypatch.setattr(I, "_privileged_gids", lambda: {0, 995})
 
     setup()
     return setup
@@ -133,7 +170,7 @@ def test_default_host_launches_like_master_and_prints_a_hint(operator, capsys):
     operator(subuid=DEFAULT_SUBID, subgid=DEFAULT_SUBID)
     rt = FakeRuntime()
     rt.launch("c", "img", map_user=True)
-    assert [c for c in rt.calls if c[0] not in ("remote",)] == [["launch", "img", "c"]]
+    assert [c for c in rt.calls if c[0] not in ("remote", "query")] == [["launch", "img", "c"]]
     out = capsys.readouterr().out
     assert "echo 'root:1005:1' | sudo tee -a " in out
     assert "root:0:" not in out
@@ -161,10 +198,10 @@ def test_root_is_never_mapped(operator, capsys, uid, gid):
     operator(uid=uid, gid=gid, subuid="root:0:4294967295\n", subgid="root:0:4294967295\n")
     rt = FakeRuntime()
     rt.launch("c", "img", map_user=True)
-    assert [c for c in rt.calls if c[0] != "remote"] == [["launch", "img", "c"]]
+    assert [c for c in rt.calls if c[0] not in ("remote", "query")] == [["launch", "img", "c"]]
     out = capsys.readouterr().out
     assert "root:0:" not in out
-    assert "never maps host root" in out
+    assert "never maps host root" in out or "privileged group" in out
 
 
 def test_sudo_with_euid_root_is_not_mapped(operator, monkeypatch):
@@ -192,6 +229,7 @@ def test_maps_onto_the_real_container_user(operator):
     assert rt.verbs() == [
         "remote get-default",
         "remote list",
+        "query /1.0",
         "init",
         "file pull",
         "config get",
@@ -218,7 +256,8 @@ def test_restricted_project_refusal_starts_unmapped(operator, capsys):
 def test_failed_start_with_the_map_retries_without_it(operator, capsys):
     rt = FakeRuntime(start_errors=1)
     rt.launch("c", "img", map_user=True)
-    assert rt.calls[-3:] == [["start", "c"], ["config", "unset", "c", "raw.idmap"], ["start", "c"]]
+    calls = [c for c in rt.calls if c[0] != "list"]
+    assert calls[-3:] == [["start", "c"], ["config", "unset", "c", "raw.idmap"], ["start", "c"]]
     assert "without the mapping" in capsys.readouterr().out
 
 
@@ -293,9 +332,7 @@ def test_incus_user_profile_lines_are_replaced(operator):
 def test_unrelated_profile_lines_are_kept(operator):
     rt = FakeRuntime(effective="both 2000-2009 3000-3009")
     rt.launch("c", "img", map_user=True)
-    assert rt.idmap_set() == [
-        "uid 2000-2009 3000-3009\ngid 2000-2009 3000-3009\nuid 1005 1001\ngid 1005 1001"
-    ]
+    assert rt.idmap_set() == ["both 2000-2009 3000-3009\nuid 1005 1001\ngid 1005 1001"]
 
 
 def test_profile_that_already_maps_us_is_left_alone(operator):
@@ -306,7 +343,14 @@ def test_profile_that_already_maps_us_is_left_alone(operator):
 
 @pytest.mark.parametrize(
     "existing",
-    ["uid 1000-1010 1000-1010", "uid 1002 1001", "gid 900-1100 900-1100", "uid nonsense"],
+    [
+        "uid 1000-1010 1000-1010",
+        "uid 1002 1001",
+        "gid 900-1100 900-1100",
+        "uid nonsense",
+        "uid 1005 2000",  # a deliberate single-id map elsewhere: not incus-user's identity line
+        "both 1005 1005",  # one Incus entry for both kinds: not split
+    ],
 )
 def test_conflicting_map_is_left_alone(operator, capsys, existing):
     rt = FakeRuntime(effective=existing)
@@ -327,3 +371,77 @@ def test_subid_parser():
     assert I._subid_allows(text, 2009)
     assert not I._subid_allows(text, 2010)
     assert not I._subid_allows(text, 100000)
+
+
+def test_lines_are_kept_verbatim_and_in_order():
+    existing = "uid 5000-5009 6000-6009\nboth 7000 7000\ngid 1005 1005"
+    assert I._merge_idmap(existing, [("uid", 1005, 1001), ("gid", 1005, 1001)]) == (
+        "uid 5000-5009 6000-6009\nboth 7000 7000\nuid 1005 1001\ngid 1005 1001"
+    )
+
+
+# --- Locality, subid authorization, privileged groups (second-opinion findings) --------------
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"server_clustered": True, "server_name": "thishost"},
+        {"server_clustered": False, "server_name": "some-vm"},
+        {},
+    ],
+)
+def test_cluster_or_forwarded_daemon_launches_in_one_step(operator, server):
+    rt = FakeRuntime(server=server)
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls[-1] == ["launch", "img", "c"] and rt.idmap_set() == []
+
+
+def test_missing_subid_files_do_not_authorize(operator, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(I, "_SUBUID", str(tmp_path / "absent-subuid"))
+    monkeypatch.setattr(I, "_SUBGID", str(tmp_path / "absent-subgid"))
+    rt = FakeRuntime()
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls[-1] == ["launch", "img", "c"] and rt.idmap_set() == []
+    assert "root:1005:1" in capsys.readouterr().out
+
+
+def test_privileged_primary_group_is_never_mapped(operator, capsys):
+    operator(gid=995)  # e.g. incus-admin as the account's primary group
+    rt = FakeRuntime()
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls[-1] == ["launch", "img", "c"] and rt.idmap_set() == []
+    out = capsys.readouterr().out
+    assert "privileged group" in out and "root:995" not in out
+
+
+def test_privileged_gids_include_the_incus_socket_group(monkeypatch, tmp_path):
+    sock = tmp_path / "unix.socket"
+    sock.write_text("")
+    monkeypatch.setattr(I, "_INCUS_SOCKETS", (str(sock),))
+    monkeypatch.setattr(I, "_PRIVILEGED_GROUPS", frozenset())
+    assert I._privileged_gids() == {0, sock.stat().st_gid}
+
+
+# --- Ambiguous failures ---------------------------------------------------------------------
+
+
+def test_failed_set_that_took_effect_counts_as_mapped(operator):
+    rt = FakeRuntime(set_error="Error: EOF", set_applies=True, start_errors=1)
+    rt.launch("c", "img", map_user=True)
+    # mapped, so the failed start is undone
+    assert ["config", "unset", "c", "raw.idmap"] in rt.calls
+
+
+def test_unset_waits_for_incus_to_finish_the_failed_start(operator, monkeypatch, capsys):
+    monkeypatch.setattr(I.time, "sleep", lambda s: None)
+    rt = FakeRuntime(start_errors=1, busy_unsets=3)
+    rt.launch("c", "img", map_user=True)
+    assert rt.calls.count(["config", "unset", "c", "raw.idmap"]) == 4
+    assert rt.calls[-1] == ["start", "c"] and rt.instance_idmap == ""
+
+
+def test_container_running_after_a_failed_start_is_kept(operator):
+    rt = FakeRuntime(start_errors=1, running_after_failed_start=True)
+    rt.launch("c", "img", map_user=True)
+    assert ["config", "unset", "c", "raw.idmap"] not in rt.calls

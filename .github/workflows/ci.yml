@@ -89,6 +89,7 @@ jobs:
       - name: Run idmap integration tests (ids not delegated)
         run: |
           cat /etc/subuid /etc/subgid; id
+          if grep -qE "^(root|0):$(id -u):" /etc/subuid; then exit 1; fi
           pytest -v -rsP -m integration tests/test_integration_idmap.py
 
       - name: Delegate the runner's uid and gid to root
@@ -104,8 +105,9 @@ jobs:
       - name: Restart Incus
         run: |
           sudo systemctl restart incus
-          sudo incus version
+          # CI-only, as in "Initialize Incus": the runner talks to the socket directly.
           sudo chmod 666 /var/lib/incus/unix.socket
+          incus list --format csv > /dev/null
 
       - name: Run idmap integration tests (ids delegated, Incus restarted)
         env:

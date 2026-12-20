@@ -9,6 +9,7 @@ BUBBLE_IT_IDMAP says what the host allows:
   creates on a mount must not be host root's.
 """
 
+import json
 import os
 import pwd
 import subprocess
@@ -100,12 +101,43 @@ def _no_shift(name):
     assert _incus("config", "device", "get", name, "opdir", "shift").strip() == ""
 
 
+def _delegated(uid, gid):
+    """Whether root's lines in /etc/subuid and /etc/subgid cover the ids, parsed here
+    independently of bubble's own helper."""
+
+    def covers(path, wanted):
+        with open(path) as f:
+            for line in f:
+                who, _, rest = line.strip().partition(":")
+                start, _, count = rest.partition(":")
+                if who in ("root", "0") and start.isdigit() and count.isdigit():
+                    if int(start) <= wanted < int(start) + int(count):
+                        return True
+        return False
+
+    return covers("/etc/subuid", uid) and covers("/etc/subgid", gid)
+
+
+def _live_map(name):
+    """The idmap the running container really has: (is_uid, is_gid, host, ns, range)."""
+    raw = _incus("config", "get", name, "volatile.last_state.idmap").strip()
+    return [
+        (e["Isuid"], e["Isgid"], e["Hostid"], e["Nsid"], e["Maprange"]) for e in json.loads(raw)
+    ]
+
+
+def _assert_no_host_root(name):
+    for _, _, host, _, size in _live_map(name):
+        assert host > 0, f"host id 0 is mapped into {name}: {_live_map(name)}"
+        assert host + size <= 2**32
+
+
 @pytest.mark.skipif(MODE != "", reason="default-host checks")
 def test_default_host_launches_as_master(runtime, launched, operator_dir):
     name, output = launched
-    if not I._subid_missing(*_operator_ids()):
-        pytest.skip("this host delegates the operator's ids to root")
+    assert not _delegated(*_operator_ids()), "the default-host job must not delegate the ids"
     assert _incus("config", "get", name, "raw.idmap").strip() == ""
+    _assert_no_host_root(name)
     _no_shift(name)
     assert "sudo tee -a /etc/subuid" in output and "root:0:" not in output
     # The operator's files are nobody's inside, as on master.
@@ -118,11 +150,9 @@ def test_default_host_launches_as_master(runtime, launched, operator_dir):
 
 @pytest.mark.skipif(MODE != "", reason="default-host checks")
 def test_refused_map_falls_back_to_a_plain_launch(runtime, base_alias, monkeypatch, capsys):
-    """Pretend the subid files allow the map although they do not: whatever Incus does with a
-    map the host has not delegated, the result is a running container, either with the map in
-    force or launched plainly, never a failed launch."""
-    if not I._subid_missing(*_operator_ids()):
-        pytest.skip("this host delegates the operator's ids to root")
+    """Pretend the subid files allow the map although they do not. Incus then fails the start
+    (newuidmap refuses), and bubble must undo the map and start the container plainly."""
+    assert not _delegated(*_operator_ids()), "the default-host job must not delegate the ids"
     monkeypatch.setattr(I, "_subid_missing", lambda uid, gid: [])
     name = f"ci-idmap-{uuid.uuid4().hex[:8]}"
     try:
@@ -133,11 +163,9 @@ def test_refused_map_falls_back_to_a_plain_launch(runtime, base_alias, monkeypat
         idmap = _incus("config", "get", name, "raw.idmap").strip()
         print(f"state={state!r} raw.idmap={idmap!r}")
         assert state == "RUNNING"
-        if idmap:
-            uid, gid = _operator_ids()
-            assert idmap.startswith(f"uid {uid} ")
-        else:
-            assert "without the mapping" in out or "not mapped" in out
+        assert idmap == ""
+        assert "did not start with your ids mapped" in out
+        _assert_no_host_root(name)
     finally:
         try:
             runtime.delete(name, force=True)
@@ -149,11 +177,15 @@ def test_refused_map_falls_back_to_a_plain_launch(runtime, base_alias, monkeypat
 def test_operator_files_belong_to_the_container_user(runtime, launched, operator_dir):
     name, output = launched
     uid, gid = _operator_ids()
+    assert _delegated(uid, gid), "the job must have delegated the runner's ids"
     cuid, cgid = runtime._container_user_ids(name)
     assert _incus("config", "get", name, "raw.idmap").strip() == (
         f"uid {uid} {cuid}\ngid {gid} {cgid}"
     )
     _no_shift(name)
+    _assert_no_host_root(name)
+    live = _live_map(name)
+    assert (True, False, uid, cuid, 1) in live and (False, True, gid, cgid, 1) in live
     assert "sudo tee" not in output
     assert _sh(runtime, name, "stat -c %u:%g /mnt/op/secret") == f"{cuid}:{cgid}"
     assert _sh(runtime, name, "cat /mnt/op/secret", user="user") == "operator only"

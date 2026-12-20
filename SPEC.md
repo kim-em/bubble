@@ -196,12 +196,15 @@ build attempt.
 Given a target, bare repo path, and image name:
 
 1. Launch an Incus container from the image
-   - On the host's own Incus daemon (not a remote such as Colima's), when
+   - On the host's own Incus daemon (a unix-socket remote whose daemon is not
+     clustered and reports this host's name; never a remote such as Colima's), when
      `/etc/subuid` and `/etc/subgid` delegate the operator's uid and primary gid
      to root, the container is created stopped, `raw.idmap` maps those ids onto
      the container's `user` (ids read from its `/etc/passwd`), and it is started:
-     files the operator mounts in belong to `user`. Host root (uid or gid 0) is
-     never mapped. An existing map (a profile's) is extended, not replaced.
+     files the operator mounts in belong to `user`. Host root (uid or gid 0) and
+     privileged groups (incus-admin, sudo, docker, the Incus socket's group, ...)
+     are never mapped. An existing map (a profile's) is extended, not replaced;
+     only incus-user's identity lines for the operator's ids are overridden.
    - Otherwise, or when Incus rejects the map (at `config set` or at start), the
      container is launched unmapped, as before, and bubble says why; the operator's
      files then belong to nobody inside. Without the subid lines, bubble prints them.
