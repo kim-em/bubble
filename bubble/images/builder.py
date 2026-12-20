@@ -95,7 +95,12 @@ def _get_bridge_dns_ip(runtime: ContainerRuntime) -> str | None:
 def _get_bridge_cidr(runtime: ContainerRuntime) -> str | None:
     """Get the full CIDR of the incus bridge (e.g. '10.228.152.1/24')."""
     try:
-        cidr = runtime.network_get("incusbr0", "ipv4.address").strip()
+        from ..incus_bridge import bridge_interface
+
+        # Read the profile on the runtime's own remote (bubble-colima: on macOS), not on
+        # the CLI's default remote, so that the bridge it names is one network_get can see.
+        bridge = bridge_interface(runtime.qualify("default"))
+        cidr = runtime.network_get(bridge, "ipv4.address").strip()
         if "/" in cidr:
             return cidr
     except (subprocess.TimeoutExpired, FileNotFoundError, RuntimeError):
