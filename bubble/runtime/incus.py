@@ -129,9 +129,14 @@ def _merge_idmap(existing: str, wanted: list[tuple[str, int, int]]) -> str | Non
     it maps them exactly as wanted."""
     entries = _parse_idmap(existing)
     hosts = {(kind, host) for kind, host, _ in wanted}
-    if entries and all(
-        size == 1 and host == ns and len(kinds) == 1 and (kinds[0], host) in hosts
-        for _, kinds, host, ns, size in entries
+    exact = {(kinds[0], h, n) for _, kinds, h, n, size in entries if size == 1}
+    if (
+        not set(wanted) <= exact
+        and entries
+        and all(
+            size == 1 and host == ns and len(kinds) == 1 and (kinds[0], host) in hosts
+            for _, kinds, host, ns, size in entries
+        )
     ):
         entries = []
     for i, (line, kinds, host, ns, size) in enumerate(entries):
@@ -168,34 +173,35 @@ _SUBUID = "/etc/subuid"
 _SUBGID = "/etc/subgid"
 
 
-def _subid_allows(text: str, wanted: int) -> bool:
-    """Whether an /etc/subuid or /etc/subgid text delegates *wanted* to root (the Incus daemon)."""
+def _root_subid_ranges(text: str) -> list[tuple[int, int]]:
+    """root's (start, count) ranges in an /etc/subuid or /etc/subgid text, read as Incus and
+    shadow do (unsigned 32-bit decimals; other lines ignored)."""
+    ranges = []
     for line in text.splitlines():
         parts = line.partition("#")[0].strip().split(":")
         if len(parts) != 3 or parts[0] not in ("root", "0"):
             continue
-        try:
-            start, count = int(parts[1]), int(parts[2])
-        except ValueError:
+        if not all(p.isascii() and p.isdigit() for p in parts[1:]):
             continue
-        if start <= wanted < start + count:
-            return True
-    return False
+        start, count = int(parts[1]), int(parts[2])
+        if start < 2**32 and 0 < count < 2**32:
+            ranges.append((start, count))
+    return ranges
+
+
+def _subid_allows(text: str, wanted: int) -> bool:
+    """Whether an /etc/subuid or /etc/subgid text delegates *wanted* to root (the Incus daemon)."""
+    return any(start <= wanted < start + count for start, count in _root_subid_ranges(text))
 
 
 def _subid_has_root_range(path: str) -> bool:
     """Whether a subid file gives root a range of at least 65536 ids (Incus's base map)."""
     try:
         with open(path) as f:
-            lines = f.read().splitlines()
+            text = f.read()
     except (OSError, UnicodeDecodeError):
         return False
-    for line in lines:
-        parts = line.partition("#")[0].strip().split(":")
-        if len(parts) == 3 and parts[0] in ("root", "0") and parts[2].isdigit():
-            if int(parts[2]) >= 65536:
-                return True
-    return False
+    return any(count >= 65536 for _, count in _root_subid_ranges(text))
 
 
 def _subid_missing(uid: int, gid: int) -> list[tuple[str, int]]:
@@ -397,28 +403,41 @@ class IncusRuntime(ContainerRuntime):
 
     def _unmap_after_failed_start(self, name: str) -> bool:
         """Remove our raw.idmap from a container whose start just failed. Incus cleans up a
-        failed start with a "stop" operation and refuses config changes until it ends, so wait
-        for it (bounded). False when the container turns out to be running after all (the map
-        is then in force and there is nothing to undo)."""
+        failed start with a "stop" operation, during which it reports the container as Running
+        (or Ready) and refuses config changes, so first wait (bounded) until it is either
+        Stopped, or running with a live init process (a start whose success was not reported:
+        the map is then in force, and False means there is nothing to undo)."""
         deadline = time.monotonic() + 60
         while True:
             try:
-                if self._instance_status(name) == "Running":
+                state = self._instance_state(name)
+                if state == "live":
                     return False
-                # Checked each time: an unset whose response was lost has still happened.
-                if self._run(["config", "get", self._q(name), "raw.idmap"]):
-                    self._run(["config", "unset", self._q(name), "raw.idmap"])
-                return True
+                if state == "stopped":
+                    # Checked each time: an unset whose response was lost has still happened.
+                    if self._run(["config", "get", self._q(name), "raw.idmap"]):
+                        self._run(["config", "unset", self._q(name), "raw.idmap"])
+                    return True
             except IncusError:
                 if time.monotonic() > deadline:
                     raise
-                time.sleep(1)
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{name} did not settle after a failed start")
+            time.sleep(1)
 
-    def _instance_status(self, name: str) -> str:
-        data = self._run_json(["list", "--fast", self._q(name)])
+    def _instance_state(self, name: str) -> str:
+        """ "stopped", "live" (running with an init process), or "" while Incus is busy.
+        Full state (not --fast): only that shows the init pid."""
+        data = self._run_json(["list", self._q(name)])
         for c in data if isinstance(data, list) else []:
-            if c.get("name") == name.split(":", 1)[-1]:
-                return c.get("status") or ""
+            if c.get("name") != name.split(":", 1)[-1]:
+                continue
+            status = c.get("status") or ""
+            pid = (c.get("state") or {}).get("pid") or 0
+            if status == "Stopped":
+                return "stopped"
+            if status in ("Running", "Ready") and pid > 0:
+                return "live"
         return ""
 
     def _is_local_daemon(self) -> bool:
@@ -492,10 +511,10 @@ class IncusRuntime(ContainerRuntime):
                 "onto the container's user."
             )
             if all(_subid_has_root_range(path) for path, _ in missing):
-                # Only appended to a file that already gives root its base range: a file
-                # created with nothing but this line would leave Incus with no range at all.
-                adds = " && ".join(f"echo 'root:{i}:1' | sudo tee -a {path}" for path, i in missing)
-                message += f" To allow it:\n  {adds}"
+                # Named only for a file that already gives root its base range: a file holding
+                # nothing but this line would leave Incus with no range at all.
+                adds = " and ".join(f"the line root:{i}:1 to {path}" for path, i in missing)
+                message += f" To allow it, an administrator can add {adds}."
             _notice(message)
             return None
         return ids

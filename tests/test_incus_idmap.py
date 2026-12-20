@@ -59,6 +59,7 @@ class FakeRuntime(I.IncusRuntime):
         server=None,
         set_applies=False,
         busy_unsets=0,
+        stopping_polls=0,
         running_after_failed_start=False,
     ):
         super().__init__(remote=remote)
@@ -67,6 +68,7 @@ class FakeRuntime(I.IncusRuntime):
         )
         self.set_applies = set_applies  # a failed `config set` that took effect anyway
         self.busy_unsets = busy_unsets
+        self.stopping_polls = stopping_polls  # polls during Incus's post-failure "stop"
         self.running_after_failed_start = running_after_failed_start
         self.instance_idmap = ""
         self.calls = []
@@ -104,11 +106,20 @@ class FakeRuntime(I.IncusRuntime):
             if self.busy_unsets:
                 self.busy_unsets -= 1
                 raise _err(args, BUSY)
+            if not self.instance_idmap:
+                raise _err(args, "Error: Can't unset key 'raw.idmap', it's not currently set")
             self.instance_idmap = ""
             return ""
         if args[:1] == ["list"]:
-            status = "Running" if self.running_after_failed_start else "Stopped"
-            return json.dumps([{"name": args[2], "status": status}])
+            if self.stopping_polls:
+                # What Incus renders while its "stop" cleanup holds the operation lock.
+                self.stopping_polls -= 1
+                entry = {"name": args[1], "status": "Running", "state": {"pid": -1}}
+            elif self.running_after_failed_start:
+                entry = {"name": args[1], "status": "Running", "state": {"pid": 4242}}
+            else:
+                entry = {"name": args[1], "status": "Stopped", "state": {"pid": 0}}
+            return json.dumps([entry])
         if args[:1] == ["start"] and self.start_errors:
             self.start_errors -= 1
             raise _err(args, START_FAILED)
@@ -173,7 +184,7 @@ def test_default_host_launches_like_master_and_prints_a_hint(operator, capsys):
     rt.launch("c", "img", map_user=True)
     assert [c for c in rt.calls if c[0] not in ("remote", "query")] == [["launch", "img", "c"]]
     out = capsys.readouterr().out
-    assert "echo 'root:1005:1' | sudo tee -a " in out
+    assert "the line root:1005:1 to " in out and "tee" not in out
     assert "root:0:" not in out
 
 
@@ -464,12 +475,28 @@ def test_container_running_after_a_failed_start_is_kept(operator):
     assert ["config", "unset", "c", "raw.idmap"] not in rt.calls
 
 
-def test_unset_already_done_is_not_repeated(operator):
-    # An unset whose response was lost: the key is gone, so no second unset (which Incus
-    # would refuse with "not currently set").
-    rt = FakeRuntime(start_errors=1)
+def test_running_status_during_the_stop_cleanup_is_not_success(operator, monkeypatch):
+    # Incus reports Running while it cleans up a failed start: no live init pid, so wait.
+    monkeypatch.setattr(I.time, "sleep", lambda s: None)
+    rt = FakeRuntime(start_errors=1, stopping_polls=3)
     rt.launch("c", "img", map_user=True)
-    assert rt.calls.count(["config", "unset", "c", "raw.idmap"]) == 1
+    assert ["config", "unset", "c", "raw.idmap"] in rt.calls
+    assert rt.calls[-1] == ["start", "c"] and rt.instance_idmap == ""
+
+
+def test_profile_already_mapping_identity_ids_is_left_inherited(operator):
+    operator(uid=1001, gid=1001)
+    rt = FakeRuntime(effective="uid 1001 1001\ngid 1001 1001")
+    rt.launch("c", "img", map_user=True)
+    assert rt.idmap_set() == []
+
+
+def test_subid_parser_is_strict():
+    assert not I._subid_allows("root:-5:2000\n", 1005)
+    assert not I._subid_allows("root:1005:\u00b2\n", 1005)
+    assert I._root_subid_ranges("root:bad:65536\nroot:1000000:1000000000\n") == [
+        (1000000, 1000000000)
+    ]
 
 
 @pytest.mark.parametrize(

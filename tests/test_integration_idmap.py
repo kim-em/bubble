@@ -177,7 +177,7 @@ def test_default_host_launches_as_master(runtime, launched, operator_dir):
     assert _incus("config", "get", name, "raw.idmap").strip() == ""
     _assert_no_host_root(runtime, name)
     _no_shift(name)
-    assert "sudo tee -a /etc/subuid" in output and "root:0:" not in output
+    assert "the line root:" in output and "root:0:" not in output
     # The operator's files are nobody's inside, as on master.
     assert _sh(runtime, name, "stat -c %u /mnt/op/secret") == OVERFLOW_ID
     # Container root is not host root on the mount: it cannot read or write the operator's files.
@@ -233,7 +233,7 @@ def test_operator_files_belong_to_the_container_user(runtime, launched, operator
     assert maps(True, uid, cuid) and maps(False, gid, cgid), live
     kernel = _kernel_maps(runtime, name)
     assert (cuid, uid, 1) in kernel["uid"] and (cgid, gid, 1) in kernel["gid"], kernel
-    assert "sudo tee" not in output
+    assert "the line root:" not in output
     assert _sh(runtime, name, "stat -c %u:%g /mnt/op/secret") == f"{cuid}:{cgid}"
     assert _sh(runtime, name, "cat /mnt/op/secret", user="user") == "operator only"
     _sh(runtime, name, "touch /mnt/op/by-user", user="user")
