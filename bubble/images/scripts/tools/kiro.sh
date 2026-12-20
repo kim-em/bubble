@@ -22,16 +22,17 @@ case "$ARCH" in
 esac
 
 KIRO_URL="https://prod.download.cli.kiro.dev/stable/${KIRO_CLI_VERSION}/${KIRO_ARCHIVE}"
-curl -fsSL "$KIRO_URL" -o /tmp/kiro-cli.tar.gz
-echo "${KIRO_SHA256}  /tmp/kiro-cli.tar.gz" | sha256sum -c -
-tar -xzf /tmp/kiro-cli.tar.gz -C /tmp
-install -m 0755 /tmp/kirocli/bin/kiro-cli /usr/local/bin/kiro-cli
+KIRO_TMP=$(mktemp -d)
+curl -fsSL "$KIRO_URL" -o "$KIRO_TMP/kiro-cli.tar.gz"
+echo "${KIRO_SHA256}  $KIRO_TMP/kiro-cli.tar.gz" | sha256sum -c -
+tar -xzf "$KIRO_TMP/kiro-cli.tar.gz" -C "$KIRO_TMP"
+install -m 0755 "$KIRO_TMP/kirocli/bin/kiro-cli" /usr/local/bin/kiro-cli
 # Kiro 2.x ships separate chat and terminal helpers; 3.x folds them into kiro-cli.
 for helper in kiro-cli-chat kiro-cli-term; do
-    if [ -f "/tmp/kirocli/bin/$helper" ]; then
-        install -m 0755 "/tmp/kirocli/bin/$helper" "/usr/local/bin/$helper"
+    if [ -f "$KIRO_TMP/kirocli/bin/$helper" ]; then
+        install -m 0755 "$KIRO_TMP/kirocli/bin/$helper" "/usr/local/bin/$helper"
     fi
 done
-rm -rf /tmp/kirocli /tmp/kiro-cli.tar.gz
+rm -rf "$KIRO_TMP"
 
 echo "Kiro CLI installed: $(kiro-cli --version 2>/dev/null || echo 'unknown version')"
