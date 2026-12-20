@@ -1,5 +1,7 @@
 """Tests for the pluggable tool installation system."""
 
+import json
+
 import pytest
 from click.testing import CliRunner
 
@@ -245,6 +247,53 @@ def test_tool_script_uses_pinned_npm_versions():
     # vibe is Python, installed via uv rather than npm, but still pinned.
     script = tool_script("vibe")
     assert "mistral-vibe==${VIBE_VERSION}" in script
+
+
+def test_kiro_script_downloads_the_archives_the_pins_cover():
+    """The archives kiro.sh fetches are the ones fetch_latest_pins checksums."""
+    from bubble.tools import KIRO_ARCHIVE_ARM64, KIRO_ARCHIVE_X64
+
+    script = tool_script("kiro")
+    assert f'KIRO_ARCHIVE="{KIRO_ARCHIVE_X64}"' in script
+    assert f'KIRO_ARCHIVE="{KIRO_ARCHIVE_ARM64}"' in script
+
+
+def test_fetch_latest_pins_reads_kiro_archives_from_manifest(monkeypatch):
+    """Kiro checksums come from the manifest entries for the archives kiro.sh uses."""
+    import io
+    import urllib.request
+
+    from bubble.tools import KIRO_ARCHIVE_ARM64, KIRO_ARCHIVE_X64, fetch_latest_pins
+
+    kiro_manifest = {
+        "version": "3.13.0",
+        "packages": [
+            {"download": f"3.13.0/{KIRO_ARCHIVE_X64}", "sha256": "a" * 64},
+            {"download": f"3.13.0/{KIRO_ARCHIVE_ARM64}", "sha256": "b" * 64},
+            {"download": "3.13.0/kirocli-x86_64-linux.zip", "sha256": "c" * 64},
+        ],
+    }
+    responses = {
+        "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt": (
+            "1" * 64
+            + "  node-v22.99.0-linux-x64.tar.xz\n"
+            + "2" * 64
+            + "  node-v22.99.0-linux-arm64.tar.xz\n"
+        ),
+        "https://prod.download.cli.kiro.dev/stable/latest/manifest.json": json.dumps(kiro_manifest),
+        "https://pypi.org/pypi/mistral-vibe/json": json.dumps({"info": {"version": "9.9.9"}}),
+    }
+
+    def fake_urlopen(url):
+        if url.startswith("https://registry.npmjs.org/"):
+            return io.BytesIO(json.dumps({"version": "1.2.3"}).encode())
+        return io.BytesIO(responses[url].encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    pins = fetch_latest_pins()
+    assert pins["KIRO_CLI_VERSION"] == "3.13.0"
+    assert pins["KIRO_CLI_SHA256_X64"] == "a" * 64
+    assert pins["KIRO_CLI_SHA256_ARM64"] == "b" * 64
 
 
 def test_tool_script_verifies_node_checksum():

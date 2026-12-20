@@ -286,6 +286,12 @@ def combined_tool_script(enabled_tools: list[str]) -> str | None:
     return "\n".join(parts)
 
 
+# Kiro CLI release archives that kiro.sh downloads; the checksums pinned for them
+# come from Kiro's manifest. Kiro stopped publishing .tar.xz archives with 3.x.
+KIRO_ARCHIVE_X64 = "kirocli-x86_64-linux.tar.gz"
+KIRO_ARCHIVE_ARM64 = "kirocli-aarch64-linux-musl.tar.gz"
+
+
 def fetch_latest_pins() -> dict:
     """Fetch the latest versions and checksums from upstream sources.
 
@@ -339,8 +345,8 @@ def fetch_latest_pins() -> dict:
     )
     pins["KIRO_CLI_VERSION"] = data["version"]
     packages = {p["download"].rsplit("/", 1)[-1]: p for p in data["packages"]}
-    pins["KIRO_CLI_SHA256_X64"] = packages["kirocli-x86_64-linux.tar.xz"]["sha256"]
-    pins["KIRO_CLI_SHA256_ARM64"] = packages["kirocli-aarch64-linux-musl.tar.xz"]["sha256"]
+    pins["KIRO_CLI_SHA256_X64"] = packages[KIRO_ARCHIVE_X64]["sha256"]
+    pins["KIRO_CLI_SHA256_ARM64"] = packages[KIRO_ARCHIVE_ARM64]["sha256"]
 
     # Pi coding agent: latest npm version
     data = json.loads(

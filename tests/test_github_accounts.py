@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -186,6 +187,16 @@ def test_preflight_cache_does_not_reuse_another_accounts_permissions(monkeypatch
     assert bob._get_repo_node_id("owner", "private", "c") == "bob-node"
 
 
+def test_repository_id_cache_does_not_reuse_another_accounts_lookup(monkeypatch):
+    alice, bob = handler_for("alice", "alice-secret"), handler_for("bob", "bob-secret")
+    monkeypatch.setattr(ap.AuthProxyHandler, "_repo_database_id_cache", {})
+    alice.rate_limiter = bob.rate_limiter = SimpleNamespace(check=lambda _: True)
+    alice._github_graphql_query = lambda *a: {"data": {"repository": {"databaseId": 1}}}
+    bob._github_graphql_query = lambda *a: {"data": {"repository": None}}
+    assert alice._get_repo_database_id("owner", "private", "c") == ("1", None)
+    assert bob._get_repo_database_id("owner", "private", "c")[0] is None
+
+
 def test_missing_selected_credential_never_falls_back_to_default():
     handler = handler_for("alice", "")
     handler.send_response.assert_called_with(403)
@@ -194,14 +205,16 @@ def test_missing_selected_credential_never_falls_back_to_default():
 
 def test_old_daemon_is_rejected_for_a_selected_account(monkeypatch):
     monkeypatch.setenv("BUBBLE_GITHUB_ACCOUNT", "alice")
-    endpoint = {
-        "tcp": {"host": "127.0.0.1", "port": 7654},
-        "pid": os.getpid(),
-        "capabilities": ["allow-push"],
-    }
-    assert not gt._endpoint_alive(endpoint)
-    endpoint["capabilities"].append("github-account")
-    assert gt._endpoint_alive(endpoint)
+    # The liveness check also connects to the listener, so give it a real one.
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        endpoint = {
+            "tcp": {"host": "127.0.0.1", "port": listener.getsockname()[1]},
+            "pid": os.getpid(),
+            "capabilities": ["allow-push"],
+        }
+        assert not gt._endpoint_alive(endpoint)
+        endpoint["capabilities"].append("github-account")
+        assert gt._endpoint_alive(endpoint)
 
 
 def test_account_credential_pruning_retains_live_containers(tmp_path, monkeypatch):
