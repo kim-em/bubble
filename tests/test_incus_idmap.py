@@ -64,7 +64,9 @@ class FakeRuntime(I.IncusRuntime):
     ):
         super().__init__(remote=remote)
         self.server = (
-            {"server_clustered": False, "server_name": "thishost"} if server is None else server
+            {"server_clustered": False, "server_name": "thishost", "server_pid": 4242}
+            if server is None
+            else server
         )
         self.set_applies = set_applies  # a failed `config set` that took effect anyway
         self.busy_unsets = busy_unsets
@@ -159,7 +161,7 @@ def operator(monkeypatch, tmp_path):
         monkeypatch.setattr(I.socket, "gethostname", lambda: "thishost")
         monkeypatch.setattr(I.platform, "system", lambda: "Linux")
         monkeypatch.setattr(I, "_privileged_gids", lambda sockets=(): {0, 995})
-        monkeypatch.setattr(I, "_is_incusd", lambda pid: True)
+        monkeypatch.setattr(I, "_is_incusd", lambda pid: pid == 4242)
 
     setup()
     return setup
@@ -612,3 +614,56 @@ def test_custom_socket_group_from_the_remote_is_privileged(monkeypatch):
 def test_remote_socket_paths_are_recorded(operator):
     rt = FakeRuntime(remotes={"local": {"Addrs": ["unix:///srv/incus/admin.socket"]}})
     assert rt._is_local_daemon() and rt._sockets == ("/srv/incus/admin.socket",)
+
+
+def test_single_slash_unix_remote_socket_is_recorded(operator):
+    rt = FakeRuntime(remotes={"local": {"Addrs": ["unix:/srv/incus/admin.socket"]}})
+    assert rt._is_local_daemon() and rt._sockets == ("/srv/incus/admin.socket",)
+
+
+def test_explicitly_qualified_names_are_not_mapped(operator):
+    rt = FakeRuntime()
+    rt.launch("other:c", "img", map_user=True)
+    assert rt.calls == [["launch", "img", "other:c"]]
+
+
+def test_is_incusd_accepts_the_nixos_wrapper(monkeypatch, tmp_path):
+    import builtins
+
+    real_open = builtins.open
+
+    def fake_open(path, *a, **k):
+        if path == "/proc/77/comm":
+            return real_open(tmp_path / "comm", *a, **k)
+        return real_open(path, *a, **k)
+
+    (tmp_path / "comm").write_text(".incusd-wrapped\n")
+    monkeypatch.setattr(builtins, "open", fake_open)
+    assert I._is_incusd(77) and not I._is_incusd(True)
+
+
+def test_privileged_gids_resolve_group_names_and_incus_dir(monkeypatch):
+    monkeypatch.setattr(I, "_INCUS_SOCKETS", ())
+    monkeypatch.delenv("INCUS_SOCKET", raising=False)
+    monkeypatch.setenv("INCUS_DIR", "/srv/incus")
+
+    def getgrnam(name):
+        if name == "incus-admin":
+            return types.SimpleNamespace(gr_gid=990)
+        raise KeyError(name)
+
+    monkeypatch.setattr(I.grp, "getgrnam", getgrnam)
+    stats = {"/srv/incus/unix.socket": 991}
+    monkeypatch.setattr(I.os, "stat", lambda p: types.SimpleNamespace(st_gid=stats[p]))
+    assert I._privileged_gids() == {0, 990, 991}
+
+
+def test_unwritable_tmp_for_passwd_means_no_mapping(operator, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(I.tempfile, "TemporaryDirectory", boom)
+    rt = FakeRuntime()
+    rt.launch("c", "img", map_user=True)
+    assert rt.idmap_set() == [] and rt.calls[-1] == ["start", "c"]
+    assert "could not read /etc/passwd" in capsys.readouterr().out

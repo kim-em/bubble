@@ -2126,6 +2126,9 @@ class TestSharedCacheOverlay:
         assert "/shared/mathlib-cache" in overlay_cmd
         # Should chown the upper dir (not workdir) to the container user
         assert "chown user:user" in overlay_cmd
+        # `user` must own the upper before the mount: overlayfs fixes the merged root's
+        # identity at mount time.
+        assert overlay_cmd.index("chown user:user") < overlay_cmd.index("mount -t overlay")
 
     def test_shared_cache_overlay_sets_env_var(self, mock_runtime, tmp_data_dir):
         """shared_cache=overlay still sets MATHLIB_CACHE_DIR to the final path."""

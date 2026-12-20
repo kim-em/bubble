@@ -277,13 +277,14 @@ def _privileged_gids(sockets: tuple[str, ...] = ()) -> set[int]:
 def _is_incusd(pid: object) -> bool:
     """Whether *pid* is an incusd process on this host: the daemon reports its pid, and a
     socket forwarded from another machine or namespace names a process we cannot see here."""
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
         with open(f"/proc/{pid}/comm") as f:
-            return f.read().strip() == "incusd"
+            # NixOS runs the daemon through a wrapper, which renames the binary.
+            return f.read().strip() in ("incusd", ".incusd-wrapped")
     except OSError:
-        return False
+        return False  # including /proc mounted hidepid: not provably local
 
 
 class IncusRuntime(ContainerRuntime):
@@ -398,7 +399,8 @@ class IncusRuntime(ContainerRuntime):
         Disks stay plain mounts either way (see add_disk): the map is what makes the operator's
         files `user`'s, and without it they show as nobody, as they always have. Container root
         remains an unprivileged id on the host: the map adds the operator's ids, never root's."""
-        ids = self._mappable_ids() if map_user and self._is_local_daemon() else None
+        plain = ":" in name or ":" in image  # explicitly qualified: another remote, maybe
+        ids = self._mappable_ids() if map_user and not plain and self._is_local_daemon() else None
         if ids is None:
             self._run(["launch", self._q(image), self._q(name)])
             return self._get_info(name)
@@ -476,8 +478,13 @@ class IncusRuntime(ContainerRuntime):
                 entry = remotes.get(default) or {}
                 addrs = entry.get("Addrs") or [entry.get("Addr") or ""]
                 local = bool(addrs) and all(str(a).startswith("unix:") for a in addrs)
+                # As Incus parses them: "unix:" then an optional "//" (an empty path is the
+                # default socket, which _INCUS_SOCKETS covers).
                 self._sockets = tuple(
-                    str(a)[len("unix://") :] for a in addrs if str(a).startswith("unix:///")
+                    p
+                    for a in addrs
+                    if str(a).startswith("unix:")
+                    and (p := str(a).removeprefix("unix:").removeprefix("//"))
                 )
                 if local:
                     env = (json.loads(self._run(["query", "/1.0"]) or "{}") or {}).get(
@@ -572,7 +579,7 @@ class IncusRuntime(ContainerRuntime):
         was left as created (already mapped by a profile, or not mappable, with a notice)."""
         try:
             ids = self._container_user_ids(name)
-        except (IncusError, UnicodeDecodeError) as e:
+        except (IncusError, OSError) as e:
             _notice(
                 f"could not read /etc/passwd from {name} ({_error_detail(e)}), so files you "
                 "mount into it are not mapped onto its user."
