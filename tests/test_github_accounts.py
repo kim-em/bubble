@@ -187,6 +187,16 @@ def test_preflight_cache_does_not_reuse_another_accounts_permissions(monkeypatch
     assert bob._get_repo_node_id("owner", "private", "c") == "bob-node"
 
 
+def test_repository_id_cache_does_not_reuse_another_accounts_lookup(monkeypatch):
+    alice, bob = handler_for("alice", "alice-secret"), handler_for("bob", "bob-secret")
+    monkeypatch.setattr(ap.AuthProxyHandler, "_repo_database_id_cache", {})
+    alice.rate_limiter = bob.rate_limiter = SimpleNamespace(check=lambda _: True)
+    alice._github_graphql_query = lambda *a: {"data": {"repository": {"databaseId": 1}}}
+    bob._github_graphql_query = lambda *a: {"data": {"repository": None}}
+    assert alice._get_repo_database_id("owner", "private", "c") == ("1", None)
+    assert bob._get_repo_database_id("owner", "private", "c")[0] is None
+
+
 def test_missing_selected_credential_never_falls_back_to_default():
     handler = handler_for("alice", "")
     handler.send_response.assert_called_with(403)
