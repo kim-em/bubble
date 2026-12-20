@@ -201,7 +201,10 @@ Given a target, bare repo path, and image name:
      `/etc/subuid` and `/etc/subgid` delegate the operator's uid and primary gid
      to root, the container is created stopped, `raw.idmap` maps those ids onto
      the container's `user` (ids read from its `/etc/passwd`), and it is started:
-     files the operator mounts in belong to `user`. Host root (uid or gid 0) and
+     files the operator mounts in belong to `user`. There is no bubble setting: the subid
+     lines are the opt-in, and apply to every bubble created on that host. `user` then acts
+     as the operator on every mount, read-write ones included (editor data directories are
+     read-write unless `security.editor_data_write` is off). Host root (uid or gid 0) and
      privileged groups (incus-admin, sudo, docker, the Incus socket's group, ...)
      are never mapped. An existing map (a profile's) is extended, not replaced;
      only incus-user's identity lines for the operator's ids are overridden.
